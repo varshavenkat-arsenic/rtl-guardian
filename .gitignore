@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.out
+*.vcd
+*_fixed.v
+*_approved.v
+.streamlit/secrets.toml
