@@ -19,15 +19,7 @@ FALLBACK_MODELS = [
     "gemini-3.8-flash",
     "gemini-3.5-flash-lite",
 ]
-KEY_SIGNALS = [
-    "rst_n",
-    "clear_fault",
-    "current_adc",
-    "temp_adc",
-    "motor_enable",
-    "fault_trip",
-    "fault_code",
-]
+KEY_SIGNALS = None
 
 
 def sha256_text(text: str) -> str:
@@ -82,10 +74,14 @@ def safe_run_simulation(rtl_path: Path, tb_path: Path, workdir: Path) -> Dict:
             and ("ALL TESTS PASSED" in sim.stdout)
             and ("FAIL" not in sim.stdout)
         )
+        upper_out = output.upper()
+        has_failure = ("FAIL" in upper_out) or ("ERROR" in upper_out)
+        passed = (sim.returncode == 0) and (not has_failure)
+
         return {
             "stage": "simulate",
-            "passed": passed,
             "output": output,
+            "passed": passed,
             "vcd_path": vcd_path if vcd_path.exists() else None,
         }
     except subprocess.TimeoutExpired:

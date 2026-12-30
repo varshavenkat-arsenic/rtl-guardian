@@ -1,5 +1,5 @@
-import json
 import os
+import re
 import tempfile
 from pathlib import Path
 
@@ -9,142 +9,10 @@ import streamlit as st
 from agent import run_agent
 
 st.set_page_config(
-    page_title="RTL Guardian | Rugged Verilog AI Agent",
+    page_title="RTL Guardian | Verilog AI Verification Agent",
     page_icon="⚡",
     layout="wide",
 )
-
-BACKUP_FILE = Path("demo_backup.json")
-
-DEFAULT_RTL = """module motor_monitor #(
-    parameter [7:0] CURR_LIMIT = 8'd180,
-    parameter [7:0] TEMP_LIMIT = 8'd95
-)(
-    input  wire       clk,
-    input  wire       rst_n,
-    input  wire       clear_fault,
-    input  wire [7:0] current_adc,
-    input  wire [7:0] temp_adc,
-    output reg        motor_enable,
-    output reg        fault_trip,
-    output reg  [1:0] fault_code
-);
-    localparam NORMAL        = 1'b0;
-    localparam FAULT_LATCHED = 1'b1;
-    reg state;
-
-    // INTENTIONAL BUG 1: Strict '>' misses exact threshold limits (180 and 95)
-    wire over_curr = (current_adc > CURR_LIMIT);
-    wire over_temp = (temp_adc > TEMP_LIMIT);
-    wire any_fault = over_curr | over_temp;
-
-    always @(posedge clk) begin
-        if (!rst_n) begin
-            state        <= NORMAL;
-            motor_enable <= 1'b1;
-            fault_trip   <= 1'b0;
-            fault_code   <= 2'b00;
-        end else begin
-            case (state)
-                NORMAL: begin
-                    if (any_fault) begin
-                        state        <= FAULT_LATCHED;
-                        motor_enable <= 1'b0;
-                        fault_trip   <= 1'b1;
-                        fault_code   <= {over_temp, over_curr};
-                    end else begin
-                        motor_enable <= 1'b1;
-                        fault_trip   <= 1'b0;
-                        fault_code   <= 2'b00;
-                    end
-                end
-                FAULT_LATCHED: begin
-                    // INTENTIONAL BUG 2: Auto-restarts without operator clear_fault
-                    if (!any_fault) begin
-                        state        <= NORMAL;
-                        motor_enable <= 1'b1;
-                        fault_trip   <= 1'b0;
-                        fault_code   <= 2'b00;
-                    end else begin
-                        motor_enable <= 1'b0;
-                        fault_trip   <= 1'b1;
-                        fault_code   <= fault_code | {over_temp, over_curr};
-                    end
-                end
-            endcase
-        end
-    end
-endmodule
-"""
-
-DEFAULT_TB = """`timescale 1ns/1ps
-module tb_motor_monitor;
-    reg clk, rst_n, clear_fault;
-    reg [7:0] current_adc, temp_adc;
-    wire motor_enable, fault_trip;
-    wire [1:0] fault_code;
-    integer errors;
-
-    motor_monitor dut (
-        .clk(clk), .rst_n(rst_n), .clear_fault(clear_fault),
-        .current_adc(current_adc), .temp_adc(temp_adc),
-        .motor_enable(motor_enable), .fault_trip(fault_trip), .fault_code(fault_code)
-    );
-
-    initial clk = 1'b0;
-    always #5 clk = ~clk;
-
-    task check;
-        input [255:0] label;
-        input exp_en, exp_trip;
-        input [1:0] exp_code;
-        begin
-            #1;
-            if (motor_enable !== exp_en || fault_trip !== exp_trip || fault_code !== exp_code) begin
-                $display("FAIL @%0t ns [%0s]: got en=%b trip=%b code=%b | expected en=%b trip=%b code=%b",
-                         $time, label, motor_enable, fault_trip, fault_code, exp_en, exp_trip, exp_code);
-                errors = errors + 1;
-            end else begin
-                $display("PASS @%0t ns [%0s]: en=%b trip=%b code=%b",
-                         $time, label, motor_enable, fault_trip, fault_code);
-            end
-        end
-    endtask
-
-    initial begin
-        $dumpfile("wave.vcd");
-        $dumpvars(0, tb_motor_monitor);
-        errors = 0; rst_n = 0; clear_fault = 0; current_adc = 100; temp_adc = 50;
-
-        repeat (2) @(posedge clk);
-        @(negedge clk) rst_n = 1;
-        @(posedge clk); check("NORMAL_RUN", 1'b1, 1'b0, 2'b00);
-
-        @(negedge clk) current_adc = 180;
-        @(posedge clk); check("EXACT_OC_TRIP", 1'b0, 1'b1, 2'b01);
-
-        @(negedge clk) current_adc = 210;
-        @(posedge clk);
-        @(negedge clk) current_adc = 90;
-        repeat (2) @(posedge clk); check("LATCH_HOLD_NO_CLEAR", 1'b0, 1'b1, 2'b01);
-
-        @(negedge clk) clear_fault = 1;
-        @(posedge clk); check("SAFE_MANUAL_CLEAR", 1'b1, 1'b0, 2'b00);
-        @(negedge clk) clear_fault = 0;
-
-        @(negedge clk) temp_adc = 95;
-        @(posedge clk); check("EXACT_OT_TRIP", 1'b0, 1'b1, 2'b10);
-
-        @(negedge clk) clear_fault = 1;
-        @(posedge clk); check("BLOCK_CLEAR_WHILE_HOT", 1'b0, 1'b1, 2'b10);
-
-        #10;
-        if (errors == 0) $display("ALL TESTS PASSED");
-        else $display("SIMULATION FAILED with %0d error(s)", errors);
-        $finish;
-    end
-endmodule
-"""
 
 
 def sync_api_key(sidebar_key: str) -> None:
@@ -166,14 +34,18 @@ def _to_float(val: str) -> float:
         return 0.0
 
 
+def extract_top_module(rtl_code: str, fallback_stem: str) -> str:
+    match = re.search(r"\bmodule\s+([A-Za-z_][A-Za-z0-9_$]*)", rtl_code)
+    return match.group(1) if match else fallback_stem
+
+
 def plot_waveform(traces: dict, title: str, accent_color: str):
     if not traces:
         return None
 
-    preferred = ["current_adc", "temp_adc", "clear_fault", "motor_enable", "fault_trip"]
-    signals = [s for s in preferred if s in traces]
+    signals = [s for s in traces.keys() if s.lower() not in ("clk", "clock")][:6]
     if not signals:
-        signals = [s for s in traces.keys() if s != "clk"][:5]
+        signals = list(traces.keys())[:6]
     if not signals:
         return None
 
@@ -184,7 +56,7 @@ def plot_waveform(traces: dict, title: str, accent_color: str):
     scale = 1000.0 if max_t >= 5000 else 1.0
     unit = "ns" if scale == 1000.0 else "ticks"
 
-    fig, axes = plt.subplots(len(signals), 1, figsize=(7, 1.55 * len(signals)), sharex=True)
+    fig, axes = plt.subplots(len(signals), 1, figsize=(7, 1.45 * len(signals)), sharex=True)
     if len(signals) == 1:
         axes = [axes]
 
@@ -201,11 +73,6 @@ def plot_waveform(traces: dict, title: str, accent_color: str):
             vals.append(vals[-1])
         ax.step(times, vals, where="post", color=accent_color, linewidth=2.0)
 
-        if sig == "current_adc":
-            ax.axhline(180, color="#f59e0b", linestyle="--", linewidth=1, alpha=0.8)
-        elif sig == "temp_adc":
-            ax.axhline(95, color="#f59e0b", linestyle="--", linewidth=1, alpha=0.8)
-
         ax.set_ylabel(sig, color="#c9d1d9", fontsize=8, rotation=0, labelpad=45, va="center")
         ax.tick_params(colors="#8b949e", labelsize=7)
         ax.grid(True, linestyle=":", alpha=0.25, color="#8b949e")
@@ -219,7 +86,7 @@ def plot_waveform(traces: dict, title: str, accent_color: str):
 
 def make_vivado_tcl(rtl_filename: str, top_module: str) -> str:
     return (
-        "# Auto-generated Vivado Synthesis & Bitstream Script (PYNQ-Z2 / xc7z020clg400-1)\n"
+        "# Auto-generated Vivado Synthesis & Bitstream Script\n"
         f"read_verilog ./{rtl_filename}\n"
         f"synth_design -top {top_module} -part xc7z020clg400-1\n"
         "opt_design\n"
@@ -232,22 +99,20 @@ def make_vivado_tcl(rtl_filename: str, top_module: str) -> str:
     )
 
 
-def load_local_or_default(filename: str, fallback: str) -> str:
-    p = Path(filename)
-    return p.read_text(encoding="utf-8", errors="ignore") if p.exists() else fallback
-
-
-# --- SESSION STATE ---
-if "rtl_name" not in st.session_state:
-    st.session_state.rtl_name = "motor_monitor.v"
-    st.session_state.rtl_code = load_local_or_default("motor_monitor.v", DEFAULT_RTL)
-if "tb_name" not in st.session_state:
-    st.session_state.tb_name = "tb_motor_monitor.v"
-    st.session_state.tb_code = load_local_or_default("tb_motor_monitor.v", DEFAULT_TB)
-if "result" not in st.session_state:
-    st.session_state.result = None
-if "approved" not in st.session_state:
-    st.session_state.approved = False
+# --- SESSION STATE (Starts Clean) ---
+defaults = {
+    "rtl_name": "design.v",
+    "rtl_code": "",
+    "tb_name": "tb_design.v",
+    "tb_code": "",
+    "last_rtl_file": None,
+    "last_tb_file": None,
+    "result": None,
+    "approved": False,
+}
+for k, v in defaults.items():
+    if k not in st.session_state:
+        st.session_state[k] = v
 
 # --- SIDEBAR CONTROLS ---
 with st.sidebar:
@@ -262,7 +127,7 @@ with st.sidebar:
 
     st.divider()
     api_input = st.text_input(
-        "Gemini API Key (optional if set in terminal/secrets)",
+        "Gemini API Key (optional if set in Secrets)",
         type="password",
         placeholder="Paste key only if needed",
     )
@@ -273,15 +138,11 @@ with st.sidebar:
         st.caption("API Key Status: Not set (Tier 3 Offline Mode active)")
 
     st.divider()
-    use_backup = st.checkbox(
-        "Stage Wi-Fi Fallback (Replay last verified run)",
-        value=False,
-        help="Automatically enabled once you complete one live passing run.",
-    )
+    st.caption("Tip: Make sure your testbench prints `FAIL` or `ERROR` on mismatches and calls `$dumpfile(\"wave.vcd\")` for waveforms.")
 
 # --- HEADER ---
-st.title("⚡ RTL Guardian — Rugged Verilog Verification Agent")
-st.caption("Closed-Loop Gemini Reasoning + Icarus Verilog Simulation + SHA-256 Read-Only Testbench Guardrail")
+st.title("⚡ RTL Guardian — Verilog AI Verification Agent")
+st.caption("Upload or paste any Verilog RTL + locked testbench for closed-loop Gemini debugging & Icarus Verilog verification.")
 
 left_col, right_col = st.columns([1.0, 1.35], gap="large")
 
@@ -290,41 +151,52 @@ with left_col:
 
     b1, b2 = st.columns(2)
     with b1:
-        if st.button("Load Motor Fault Demo", use_container_width=True):
-            st.session_state.rtl_name = "motor_monitor.v"
-            st.session_state.rtl_code = load_local_or_default("motor_monitor.v", DEFAULT_RTL)
-            st.session_state.tb_name = "tb_motor_monitor.v"
-            st.session_state.tb_code = load_local_or_default("tb_motor_monitor.v", DEFAULT_TB)
+        if st.button("Clear Workspace", use_container_width=True):
+            st.session_state.rtl_name = "design.v"
+            st.session_state.rtl_code = ""
+            st.session_state.tb_name = "tb_design.v"
+            st.session_state.tb_code = ""
             st.session_state.result = None
             st.session_state.approved = False
-            st.toast("Loaded Induction Motor Fault-Trip Demo")
+            st.rerun()
     with b2:
         run_clicked = st.button("Verify & Run Agent", type="primary", use_container_width=True)
 
-    up_rtl = st.file_uploader("Upload RTL (.v)", type=["v", "sv"])
-    if up_rtl is not None:
+    up_rtl = st.file_uploader("Upload RTL (.v / .sv)", type=["v", "sv"])
+    if up_rtl is not None and up_rtl.file_id != st.session_state.last_rtl_file:
+        st.session_state.last_rtl_file = up_rtl.file_id
         st.session_state.rtl_name = up_rtl.name
         st.session_state.rtl_code = up_rtl.getvalue().decode("utf-8", errors="ignore")
 
     up_tb = st.file_uploader("Upload Locked Testbench (_tb.v)", type=["v", "sv"])
-    if up_tb is not None:
+    if up_tb is not None and up_tb.file_id != st.session_state.last_tb_file:
+        st.session_state.last_tb_file = up_tb.file_id
         st.session_state.tb_name = up_tb.name
         st.session_state.tb_code = up_tb.getvalue().decode("utf-8", errors="ignore")
 
     t_rtl, t_tb = st.tabs([f"RTL: {st.session_state.rtl_name}", f"Locked TB: {st.session_state.tb_name}"])
     with t_rtl:
         st.session_state.rtl_code = st.text_area(
-            "RTL Source", value=st.session_state.rtl_code, height=340, label_visibility="collapsed"
+            "RTL Source",
+            value=st.session_state.rtl_code,
+            height=340,
+            placeholder="Upload a .v file above or paste your Verilog module here...",
+            label_visibility="collapsed",
         )
     with t_tb:
-        st.code(st.session_state.tb_code, language="verilog")
+        st.session_state.tb_code = st.text_area(
+            "Testbench Source",
+            value=st.session_state.tb_code,
+            height=340,
+            placeholder="Upload a testbench file above or paste your Verilog testbench here...",
+            label_visibility="collapsed",
+        )
 
 if run_clicked:
-    st.session_state.approved = False
-    if use_backup and BACKUP_FILE.exists():
-        st.session_state.result = json.loads(BACKUP_FILE.read_text(encoding="utf-8"))
-        st.toast("Loaded verified offline backup run")
+    if not st.session_state.rtl_code.strip() or not st.session_state.tb_code.strip():
+        st.error("Please upload or paste both your RTL design and your testbench before running.")
     else:
+        st.session_state.approved = False
         with st.spinner("Running sandboxed iverilog simulation & Gemini verification loop..."):
             with tempfile.TemporaryDirectory(prefix="st_rtl_") as tmpdir:
                 tmp_path = Path(tmpdir)
@@ -338,18 +210,16 @@ if run_clicked:
                     tb_path=tb_file,
                     mode=mode,
                     max_attempts=max_attempts,
-                    save_artifacts_dir=Path.cwd(),
+                    save_artifacts_dir=tmp_path,
                 )
                 st.session_state.result = res
-                if res.get("passed") and res.get("mode") == "auto_fix":
-                    BACKUP_FILE.write_text(json.dumps(res), encoding="utf-8")
 
 with right_col:
     st.subheader("2. Live Agent Execution & Verification Proof")
     res = st.session_state.result
 
     if res is None:
-        st.info("Click **Load Motor Fault Demo** and **Verify & Run Agent** to watch the closed-loop verification run live.")
+        st.info("Upload or paste your Verilog RTL and testbench on the left, then click **Verify & Run Agent**.")
     else:
         m1, m2, m3 = st.columns(3)
         m1.metric("Outcome", "PASSED" if res["passed"] else res["mode"].upper())
@@ -384,14 +254,14 @@ with right_col:
                         st.pyplot(fig_b)
                         plt.close(fig_b)
                     else:
-                        st.caption("No baseline waveform captured.")
+                        st.caption("No baseline VCD waveform captured.")
                 with w2:
                     fig_a = plot_waveform(res.get("wave_after", {}), "AFTER (Verified Fix)", "#22c55e")
                     if fig_a:
                         st.pyplot(fig_a)
                         plt.close(fig_a)
                     else:
-                        st.caption("Fix did not pass yet — showing diagnosis in Logs tab.")
+                        st.caption("Fix did not pass yet — check the Logs tab.")
 
             with tab_logs:
                 if res.get("logs"):
@@ -414,14 +284,12 @@ with right_col:
             with tab_export:
                 if res["passed"]:
                     if st.button("Approve Patch (Human-in-the-Loop)", type="primary"):
-                        out_file = Path(f"{Path(st.session_state.rtl_name).stem}_approved.v")
-                        out_file.write_text(res["final_rtl"] + "\n", encoding="utf-8")
                         st.session_state.approved = True
                     if st.session_state.approved:
-                        st.success("Patch approved by engineer and saved locally!")
+                        st.success("Patch approved! Use the download buttons below to save your verified files.")
 
                     fixed_name = f"{Path(st.session_state.rtl_name).stem}_fixed.v"
-                    top_mod = Path(st.session_state.rtl_name).stem
+                    top_mod = extract_top_module(res["final_rtl"], Path(st.session_state.rtl_name).stem)
                     c1, c2 = st.columns(2)
                     with c1:
                         st.download_button(
