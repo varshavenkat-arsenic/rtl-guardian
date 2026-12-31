@@ -71,14 +71,36 @@ def safe_run_simulation(rtl_path: Path, tb_path: Path, workdir: Path) -> Dict:
     for old_vcd in workdir.glob("*.vcd"):
         old_vcd.unlink(missing_ok=True)
 
-    try:
+    try:    
+        tb_text = tb_path.read_text(encoding="utf-8", errors="ignore")
+        sources = [str(rtl_path), str(tb_path)]
+        if "$dumpfile" not in tb_text:
+            probe_path = workdir / "_vcd_probe.v"
+            probe_path.write_text(
+                'module __rtl_guardian_vcd_probe;\n'
+                '  initial begin\n'
+                '    $dumpfile("wave.vcd");\n'
+                '    $dumpvars(0);\n'
+                '  end\n'
+                'endmodule\n',
+                encoding="utf-8",
+            )
+            sources.append(str(probe_path))
+
+        cmd = ["iverilog", "-o", str(sim_out), *sources]
+        if rtl_path.suffix.lower() == ".sv" or tb_path.suffix.lower() == ".sv":
+            cmd.insert(1, "-g2012")
+
         comp = subprocess.run(
-            ["iverilog", "-o", str(sim_out), str(rtl_path), str(tb_path)],
+            cmd,
             cwd=workdir,
             capture_output=True,
             text=True,
             timeout=15,
         )
+
+        
+      
         if comp.returncode != 0:
             return {
                 "stage": "compile",
