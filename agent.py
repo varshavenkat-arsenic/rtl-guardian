@@ -1,4 +1,5 @@
 import argparse
+import concurrent.futures
 import difflib
 import hashlib
 import os
@@ -8,7 +9,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from google import genai
 from google.genai import types
@@ -22,10 +23,17 @@ FALLBACK_MODELS = [
 ]
 KEY_SIGNALS: Optional[List[str]] = None
 
-API_TIMEOUT_MS = 25_000
+API_TIMEOUT_MS = 18_000
+CALL_TIMEOUT_SEC = 20
 MAX_VCD_LINES = 50_000
 MAX_VCD_SIGNALS = 12
 MAX_EVENTS_PER_SIGNAL = 2_000
+
+
+def _emit(status_cb: Optional[Callable[[str], None]], msg: str) -> None:
+    print(f"[RTL-Guardian] {msg}", flush=True)
+    if status_cb:
+        status_cb(msg)
 
 
 def sha256_text(text: str) -> str:
@@ -187,27 +195,43 @@ def summarize_vcd(traces: Dict[str, List[Tuple[int, str]]]) -> str:
 
 
 def call_gemini_resilient(
-    client: Optional[genai.Client], prompt: str, temperature: float = 0.2
+    client: Optional[genai.Client],
+    prompt: str,
+    temperature: float = 0.2,
+    status_cb: Optional[Callable[[str], None]] = None,
 ) -> Tuple[Optional[str], str]:
-    """Fail fast on invalid keys and step cleanly through fallback Gemini models."""
+    """Enforce a hard 20s wall-clock cap per model so the UI can never hang."""
     if client is None:
         return None, "GEMINI_API_KEY is not set."
     last_error = "Unknown API error"
     for model in dict.fromkeys(FALLBACK_MODELS):
+        _emit(status_cb, f"Calling Gemini model `{model}` (20s max)...")
+        ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        fut = ex.submit(
+            client.models.generate_content,
+            model=model,
+            contents=prompt,
+            config=types.GenerateContentConfig(temperature=temperature),
+        )
         try:
-            resp = client.models.generate_content(
-                model=model,
-                contents=prompt,
-                config=types.GenerateContentConfig(temperature=temperature),
-            )
+            resp = fut.result(timeout=CALL_TIMEOUT_SEC)
+            ex.shutdown(wait=False)
             if resp.text and resp.text.strip():
+                _emit(status_cb, f"Response received from `{model}`.")
                 return resp.text.strip(), model
+            last_error = f"{model}: Empty response"
+        except concurrent.futures.TimeoutError:
+            ex.shutdown(wait=False, cancel_futures=True)
+            last_error = f"{model}: Timed out after {CALL_TIMEOUT_SEC}s"
+            _emit(status_cb, last_error)
         except Exception as err:
+            ex.shutdown(wait=False)
             last_error = f"{model}: {err}"
+            _emit(status_cb, f"API error on `{model}`: {err}")
             err_upper = str(err).upper()
             if any(k in err_upper for k in ("API_KEY", "401", "403", "PERMISSION_DENIED")):
                 return None, last_error
-            time.sleep(1)
+            time.sleep(0.5)
     return None, last_error
 
 
@@ -237,12 +261,14 @@ def run_agent(
     mode: str = "auto_fix",
     max_attempts: int = 3,
     save_artifacts_dir: Optional[Path] = None,
+    status_cb: Optional[Callable[[str], None]] = None,
 ) -> Dict:
     """Rugged closed-loop Verilog verification agent running inside an isolated temp sandbox."""
     original_rtl = rtl_path.read_text(encoding="utf-8", errors="ignore") if rtl_path.exists() else ""
     tb_code = tb_path.read_text(encoding="utf-8", errors="ignore") if tb_path.exists() else ""
     tb_hash = sha256_text(tb_code)
 
+    _emit(status_cb, "Running pre-flight checks...")
     issues = preflight_check(original_rtl, tb_code)
     if issues:
         return {
@@ -284,9 +310,14 @@ def run_agent(
         s_rtl.write_text(original_rtl, encoding="utf-8")
         s_tb.write_text(tb_code, encoding="utf-8")
 
-        # Baseline simulation
+        _emit(status_cb, "Compiling and running baseline iverilog simulation...")
         sim = safe_run_simulation(s_rtl, s_tb, sandbox)
+        _emit(
+            status_cb,
+            f"Baseline done (stage={sim['stage']}, passed={sim['passed']}, vcd={bool(sim['vcd_path'])}).",
+        )
         wave_before = parse_vcd(sim["vcd_path"], KEY_SIGNALS)
+        _emit(status_cb, f"Parsed {len(wave_before)} signal(s) from baseline VCD.")
         if sim["vcd_path"]:
             _safe_copy(sim["vcd_path"], artifacts_dir / "wave_before.vcd")
 
@@ -321,7 +352,7 @@ def run_agent(
                 f"Simulation Output:\n{sim['output']}\n\n"
                 f"VCD Signal Transitions:\n{vcd_summary}\n"
             )
-            text, info = call_gemini_resilient(client, tutor_prompt, temperature=0.3)
+            text, info = call_gemini_resilient(client, tutor_prompt, temperature=0.3, status_cb=status_cb)
             if not text:
                 offline_msg = (
                     f"Tier 3 Offline Tutor Report (AI unavailable: {client_err or info}).\n"
@@ -363,6 +394,7 @@ def run_agent(
         last_api_err = client_err
 
         for attempt in range(1, max_attempts + 1):
+            _emit(status_cb, f"Auto-Fix Attempt {attempt}/{max_attempts}...")
             vcd_summary = summarize_vcd(parse_vcd(sim["vcd_path"], KEY_SIGNALS))
             fix_prompt = (
                 "You are an expert Verilog RTL verification engineer.\n"
@@ -377,7 +409,7 @@ def run_agent(
                 f"Simulator Output:\n{sim['output']}\n\n"
                 f"VCD Transitions:\n{vcd_summary}\n"
             )
-            resp_text, info = call_gemini_resilient(client, fix_prompt, temperature=0.2)
+            resp_text, info = call_gemini_resilient(client, fix_prompt, temperature=0.2, status_cb=status_cb)
             if not resp_text:
                 last_api_err = info
                 break
@@ -402,12 +434,14 @@ def run_agent(
             assert sha256_text(s_tb.read_text(encoding="utf-8")) == tb_hash, "Guardrail violation: testbench changed!"
             current_rtl = candidate_rtl
 
+            _emit(status_cb, f"Re-simulating patched RTL (Attempt {attempt})...")
             sim = safe_run_simulation(s_rtl, s_tb, sandbox)
             step_log["post_output"] = sim["output"]
             step_log["passed"] = sim["passed"]
             logs.append(step_log)
 
             if sim["passed"]:
+                _emit(status_cb, "All testbench checks passed! Parsing final VCD waveform...")
                 wave_after = parse_vcd(sim["vcd_path"], KEY_SIGNALS)
                 if sim["vcd_path"]:
                     _safe_copy(sim["vcd_path"], artifacts_dir / "wave_after.vcd")
@@ -428,7 +462,7 @@ def run_agent(
                     "wave_after": wave_after,
                 }
 
-        # --- TIER 2: STRUCTURED AI DIAGNOSIS (skip redundant call if API already failed) ---
+        # --- TIER 2: STRUCTURED AI DIAGNOSIS ---
         if last_api_err and not logs:
             diag_text, diag_info = None, last_api_err
         else:
@@ -440,7 +474,7 @@ def run_agent(
                 "2. Why previous patches did not resolve it.\n"
                 "3. Exact next check a human verification engineer should perform."
             )
-            diag_text, diag_info = call_gemini_resilient(client, diag_prompt, temperature=0.2)
+            diag_text, diag_info = call_gemini_resilient(client, diag_prompt, temperature=0.2, status_cb=status_cb)
 
         if diag_text:
             return {
@@ -510,3 +544,4 @@ if __name__ == "__main__":
         if res["diff"]:
             print("\n--- VERIFIED CODE DIFF ---")
             print(res["diff"])
+
