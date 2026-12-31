@@ -1,3 +1,10 @@
+
+
+---
+
+### 2. Replace `app.py` (`Ctrl + A` → Paste → `Ctrl + S`)
+
+```python
 from __future__ import annotations
 """RTL Guardian Streamlit interface. Run with: streamlit run app.py"""
 
@@ -9,7 +16,7 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import streamlit as st
 
-from agent import run_agent
+from agent import DEFAULT_MODELS, run_agent
 
 
 st.set_page_config(
@@ -63,12 +70,24 @@ def plot_waveform(traces: dict, title: str):
     for ax, signal in zip(axes, signals):
         events = traces.get(signal, [])
         times = [t for t, _ in events]
-        values = [levels.get(str(v).lower(), 2) for _, v in events]
+        raw_vals = [str(v).lower() for _, v in events]
+        is_single_bit = all(v in levels for v in raw_vals)
+
+        if is_single_bit:
+            values = [levels[v] for v in raw_vals]
+            ax.set_yticks([0, 1, 2, 3], ["0", "1", "x", "z"])
+        else:
+            values = []
+            for v in raw_vals:
+                try:
+                    values.append(float(int(v)))
+                except ValueError:
+                    values.append(float("nan"))
+
         if times:
             times.append(end_time)
             values.append(values[-1])
             ax.step(times, values, where="post", linewidth=1.7)
-        ax.set_yticks([0, 1, 2, 3], ["0", "1", "x", "z"])
         ax.set_ylabel(signal, rotation=0, labelpad=38, va="center", fontsize=8)
         ax.grid(True, linestyle=":", alpha=0.35)
     axes[-1].set_xlabel("VCD time units (see testbench `timescale`)")
@@ -116,6 +135,15 @@ with st.sidebar:
     )
     mode = "auto_fix" if mode_label.startswith("Auto-Fix") else "tutor"
     max_attempts = st.slider("Maximum repair attempts", 1, 5, 3)
+
+    model_option = st.selectbox(
+        "Gemini model",
+        ["Auto (fallback chain)", *DEFAULT_MODELS],
+        index=0,
+        help="Automatically switches to the next Gemini model if one hits its free-tier quota.",
+    )
+    selected_model = "auto" if model_option.startswith("Auto") else model_option
+
     st.divider()
     api_key_input = st.text_input(
         "Gemini API key (optional if in Secrets)",
@@ -221,6 +249,7 @@ if run_clicked:
                         max_attempts=max_attempts,
                         save_artifacts_dir=workdir,
                         status_cb=status.write,
+                        selected_model=selected_model,
                     )
                     artifacts = {}
                     for name in ("wave_before.vcd", "wave_after.vcd"):
