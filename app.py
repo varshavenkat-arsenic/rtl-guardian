@@ -114,7 +114,9 @@ DEFAULTS = {
     "last_tb_file": None,
     "result": None,
     "approved": False,
+    "uploader_nonce": 0,
 }
+
 for key, value in DEFAULTS.items():
     if key not in st.session_state:
         st.session_state[key] = value
@@ -175,12 +177,16 @@ with left:
         )
 
     if clear_clicked:
+        next_nonce = st.session_state.get("uploader_nonce", 0) + 1
         for key, value in DEFAULTS.items():
             st.session_state[key] = value
+        st.session_state.uploader_nonce = next_nonce
         st.rerun()
 
     rtl_upload = st.file_uploader(
-        "Upload RTL (.v / .sv)", type=["v", "sv"], key="rtl_upload"
+        "Upload RTL (.v / .sv)",
+        type=["v", "sv"],
+        key=f"rtl_upload_{st.session_state.uploader_nonce}",
     )
     if rtl_upload and rtl_upload.file_id != st.session_state.last_rtl_file:
         st.session_state.last_rtl_file = rtl_upload.file_id
@@ -188,29 +194,31 @@ with left:
         st.session_state.rtl_code = rtl_upload.getvalue().decode("utf-8", errors="replace")
 
     tb_upload = st.file_uploader(
-        "Upload reference testbench (.v / .sv)", type=["v", "sv"], key="tb_upload"
+        "Upload reference testbench (.v / .sv)",
+        type=["v", "sv"],
+        key=f"tb_upload_{st.session_state.uploader_nonce}",
     )
     if tb_upload and tb_upload.file_id != st.session_state.last_tb_file:
         st.session_state.last_tb_file = tb_upload.file_id
         st.session_state.tb_name = safe_filename(tb_upload.name, "tb_design.v")
         st.session_state.tb_code = tb_upload.getvalue().decode("utf-8", errors="replace")
 
-    rtl_tab, tb_tab = st.tabs(["RTL source", "Reference testbench"])
+    rtl_tab, tb_tab = st.tabs(
+        [f"RTL: {st.session_state.rtl_name}", f"Reference TB: {st.session_state.tb_name}"]
+    )
     with rtl_tab:
-        st.session_state.rtl_code = st.text_area(
+        st.text_area(
             "RTL source code",
-            value=st.session_state.rtl_code,
             height=330,
-            key="rtl_editor",
+            key="rtl_code",
             placeholder="Paste or upload your Verilog module...",
             label_visibility="collapsed",
         )
     with tb_tab:
-        st.session_state.tb_code = st.text_area(
+        st.text_area(
             "Reference testbench code",
-            value=st.session_state.tb_code,
             height=330,
-            key="tb_editor",
+            key="tb_code",
             placeholder="Paste or upload your testbench...",
             label_visibility="collapsed",
         )
@@ -218,6 +226,7 @@ with left:
             "The agent does not edit the reference testbench during a run. "
             "Changing it here changes the reference for the next run."
         )
+
 
 
 if run_clicked:
