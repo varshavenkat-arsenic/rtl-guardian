@@ -1,5 +1,5 @@
 from __future__ import annotations
-"""RTL Guardian: AI-assisted RTL repair with strict simulation verdicts."""
+"""RTL Guardian: AI-assisted RTL & Testbench verification agent."""
 
 import argparse
 import difflib
@@ -24,13 +24,12 @@ FENCE = chr(96) * 3
 PASS_MARKER = "RTL_GUARDIAN_PASS"
 FAIL_MARKER = "RTL_GUARDIAN_FAIL"
 DEFAULT_MODELS = [
-    "gemini-3.5-flash-lite",
-    "gemini-3.6-flash",
-    "gemini-3.1-flash-lite",
     "gemini-helium",
+    "gemini-3.6-flash",
     "gemini-4-hydrogen",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
     "gemini-3.8-flash",
-    "gemini-2.5-flash",
 ]
 MAX_SOURCE_BYTES = 300_000
 MAX_VCD_LINES = 100_000
@@ -71,12 +70,46 @@ def preflight_check(rtl: str, tb: str) -> list[str]:
     return issues
 
 
+def audit_testbench_static(tb: str) -> list[str]:
+    cleaned = re.sub(r"/\*.*?\*/", "", tb or "", flags=re.S)
+    cleaned = re.sub(r"//.*", "", cleaned)
+    warnings = []
+    if PASS_MARKER not in cleaned:
+        warnings.append(
+            f"Missing {PASS_MARKER} — a clean simulator exit alone is marked INCONCLUSIVE."
+        )
+    if re.search(r"\b(clk|clock)\b", cleaned, flags=re.I):
+        if not re.search(r"\b(always\s*#|forever\b)", cleaned):
+            warnings.append(
+                "Clock signal found, but no continuous clock generator (always #... or forever) detected."
+            )
+    if not re.search(r"\$(finish|stop)\b", cleaned):
+        warnings.append("No $finish or $stop found; simulation may time out.")
+    return warnings
+
+
 def _find_vcd(workdir: Path) -> Optional[Path]:
     preferred = workdir / "wave.vcd"
     if preferred.is_file() and preferred.stat().st_size:
         return preferred
     candidates = [p for p in workdir.glob("*.vcd") if p.is_file() and p.stat().st_size]
     return max(candidates, key=lambda p: p.stat().st_mtime) if candidates else None
+
+
+def check_compile_only(rtl_path: Path, tb_path: Path, workdir: Path) -> tuple[bool, str]:
+    output_file = workdir / "rtl_guardian_tb_check.out"
+    try:
+        comp = subprocess.run(
+            ["iverilog", "-g2012", "-Wall", "-o", str(output_file), str(rtl_path), str(tb_path)],
+            cwd=str(workdir), capture_output=True, text=True,
+            timeout=COMPILE_TIMEOUT, check=False,
+        )
+        text = (comp.stdout + "\n" + comp.stderr).strip()
+        return comp.returncode == 0, text or "Compiled cleanly with iverilog -g2012 -Wall."
+    except subprocess.TimeoutExpired:
+        return False, "Compilation timed out."
+    except FileNotFoundError as exc:
+        return False, f"Simulator executable unavailable: {exc}"
 
 
 def safe_run_simulation(rtl_path: Path, tb_path: Path, workdir: Path) -> dict:
@@ -229,7 +262,7 @@ def _is_skip_model_error(message: str) -> bool:
     u = message.upper()
     return any(x in u for x in (
         "429", "RESOURCE_EXHAUSTED", "QUOTA", "404", "NOT_FOUND",
-        "504", "DEADLINE_EXCEEDED", "NOT SUPPORTED"
+        "503", "UNAVAILABLE", "OVERLOADED", "504", "DEADLINE_EXCEEDED", "NOT SUPPORTED"
     ))
 
 
@@ -293,9 +326,10 @@ def call_gemini(
                 break
             if _is_skip_model_error(err_text):
                 skipped.add(model)
-                emit(status_cb, f"`{model}` hit quota or is unavailable — switching to next model...")
+                short_err = err_text.splitlines()[0][:90]
+                emit(status_cb, f"`{model}` skipped ({short_err}) — switching to next model...")
                 continue
-            emit(status_cb, f"Gemini error on `{model}`: {err_text[:160]}")
+            emit(status_cb, f"Gemini error on `{model}`: {err_text[:140]}")
             time.sleep(0.4)
     return None, last_error
 
@@ -319,6 +353,8 @@ def _result(**values) -> dict:
         "logs": [], "diff": "", "message": "", "final_rtl": "",
         "wave_before": {}, "wave_after": {},
         "baseline_status": "UNKNOWN", "final_status": "UNKNOWN",
+        "tb_warnings": [], "proposed_tb": "", "tb_compile_ok": False,
+        "tb_compile_output": "", "proposed_tb_warnings": [],
     }
     result.update(values)
     return result
@@ -334,7 +370,7 @@ def run_agent(
     original = rtl_path.read_text(encoding="utf-8", errors="replace") if rtl_path.is_file() else ""
     tb = tb_path.read_text(encoding="utf-8", errors="replace") if tb_path.is_file() else ""
     tb_hash = sha256_text(tb)
-    mode = mode if mode in {"auto_fix", "tutor"} else "auto_fix"
+    mode = mode if mode in {"auto_fix", "tutor", "tb_audit"} else "auto_fix"
     max_attempts = max(1, min(int(max_attempts), 5))
     issues = preflight_check(original, tb)
     if issues:
@@ -344,7 +380,9 @@ def run_agent(
             message="Input checks failed:\n- " + "\n- ".join(issues)
         )
 
-    rtl_name, tb_name = safe_filename(rtl_path.name, "design.v"), safe_filename(tb_path.name, "tb_design.v")
+    tb_warnings = audit_testbench_static(tb)
+    rtl_name = safe_filename(rtl_path.name, "design.v")
+    tb_name = safe_filename(tb_path.name, "tb_design.v")
     artifacts = Path(save_artifacts_dir or rtl_path.parent)
     artifacts.mkdir(parents=True, exist_ok=True)
     dead_models: set[str] = set()
@@ -354,6 +392,73 @@ def run_agent(
         s_rtl, s_tb = sandbox / rtl_name, sandbox / tb_name
         s_rtl.write_text(original, encoding="utf-8")
         s_tb.write_text(tb, encoding="utf-8")
+
+        if mode == "tb_audit":
+            emit(status_cb, f"Running static testbench checks ({len(tb_warnings)} warning(s))...")
+            baseline = safe_run_simulation(s_rtl, s_tb, sandbox)
+            before = parse_vcd(baseline.get("vcd_path"))
+            emit(status_cb, "Auditing testbench against RTL specification...")
+            prompt = (
+                "You are a senior RTL verification engineer auditing a Verilog testbench.\n"
+                "Repair ONLY the testbench so it accurately and thoroughly verifies the intended\n"
+                "behavior described in the RTL's specification comments and port interface.\n"
+                "Do NOT weaken checks to make a buggy RTL pass — the testbench must catch real bugs.\n\n"
+                "Mandatory requirements for the repaired testbench:\n"
+                "1. Include `timescale 1ns/1ps and a continuous clock generator (e.g., always #5 clk = ~clk;) if clocked.\n"
+                "2. Drive reset with the correct active polarity and hold it across at least one active clock edge.\n"
+                "3. Avoid race conditions: drive stimulus on negedge (or after #1) and sample outputs after posedge #1.\n"
+                "4. Test all documented features, edge cases, and wraparound/corner cases with explicit self-checks.\n"
+                "5. Include $dumpfile(\"wave.vcd\"); and $dumpvars(0, <tb_module>); for waveform capture.\n"
+                f"6. Track failures with an integer counter. Print $display(\"{PASS_MARKER}\"); ONLY if fail_count == 0,\n"
+                f"   otherwise print $display(\"{FAIL_MARKER}\"); and call $finish.\n\n"
+                "Give a concise bullet list of the testbench bugs you found, then output exactly ONE complete\n"
+                f"repaired testbench inside a single {FENCE}verilog code block.\n\n"
+                f"RTL (for port interface & intended behavior specification):\n{FENCE}verilog\n{original}\n{FENCE}\n"
+                f"Current Testbench to audit & repair:\n{FENCE}verilog\n{tb}\n{FENCE}\n"
+                f"Static warnings detected:\n" + ("\n".join(f"- {w}" for w in tb_warnings) or "- None") + "\n"
+                f"Current baseline simulation output ({baseline['status']}):\n{baseline['output']}\n"
+            )
+            response, model = call_gemini(
+                prompt, status_cb, selected_model=selected_model, dead_models=dead_models
+            )
+            if not response:
+                return _result(
+                    tier="Tier 3 - Local diagnostics", mode="tb_audit", attempts=1,
+                    tb_sha256=tb_hash, model_used="offline-local-diagnostics",
+                    message=f"Testbench audit unavailable: {model}",
+                    final_rtl=original, wave_before=before["traces"],
+                    baseline_status=baseline["status"], final_status="OFFLINE",
+                    tb_warnings=tb_warnings,
+                )
+
+            proposed_tb = extract_verilog(response)
+            reasoning = response.split(FENCE)[0].strip()
+            compile_ok, compile_out = False, "No complete testbench module extracted."
+            proposed_warnings = []
+            if proposed_tb:
+                cand_tb = sandbox / f"proposed_{tb_name}"
+                cand_tb.write_text(proposed_tb + "\n", encoding="utf-8")
+                emit(status_cb, "Compiling proposed testbench against RTL interface...")
+                compile_ok, compile_out = check_compile_only(s_rtl, cand_tb, sandbox)
+                proposed_warnings = audit_testbench_static(proposed_tb)
+                emit(
+                    status_cb,
+                    "Proposed testbench compiled cleanly." if compile_ok else "Proposed testbench has compile errors.",
+                )
+
+            return _result(
+                passed=False,
+                tier="Testbench Audit — Ready for Human Approval" if compile_ok else "Testbench Audit — Compile Check Failed",
+                mode="tb_audit", attempts=1, tb_sha256=tb_hash, model_used=model,
+                diff=make_diff(tb, proposed_tb, tb_name) if proposed_tb else "",
+                message=reasoning or "Testbench audit complete. Review the diff and click Apply & Lock.",
+                final_rtl=original, wave_before=before["traces"],
+                baseline_status=baseline["status"],
+                final_status="TB READY" if compile_ok else "TB COMPILE ERR",
+                tb_warnings=tb_warnings, proposed_tb=proposed_tb,
+                tb_compile_ok=compile_ok, tb_compile_output=compile_out,
+                proposed_tb_warnings=proposed_warnings,
+            )
 
         emit(status_cb, "Running baseline Icarus Verilog simulation...")
         baseline = safe_run_simulation(s_rtl, s_tb, sandbox)
@@ -369,6 +474,7 @@ def run_agent(
                 message="Unmodified RTL passed the reference testbench.",
                 final_rtl=original, wave_before=before["traces"],
                 wave_after=before["traces"], baseline_status="PASS", final_status="PASS",
+                tb_warnings=tb_warnings,
                 logs=[{"attempt": 0, "stage": "baseline", "output": baseline["output"]}],
             )
 
@@ -398,6 +504,7 @@ def run_agent(
                 tb_sha256=tb_hash, model_used=model, message=feedback,
                 final_rtl=original, wave_before=before["traces"],
                 baseline_status=baseline["status"], final_status=baseline["status"],
+                tb_warnings=tb_warnings,
                 logs=[{"attempt": 1, "stage": baseline["stage"], "output": baseline["output"]}],
             )
 
@@ -435,6 +542,7 @@ def run_agent(
             if not candidate:
                 log["status"] = "No complete Verilog module found in response."
                 logs.append(log)
+                emit(status_cb, f"Attempt {attempt}: no complete Verilog module found.")
                 continue
             if sha256_text(s_tb.read_text(encoding="utf-8")) != tb_hash:
                 raise RuntimeError("Reference testbench integrity check failed.")
@@ -444,6 +552,7 @@ def run_agent(
             log["post_output"] = sim["output"]
             log["verification_status"] = sim["status"]
             logs.append(log)
+            emit(status_cb, f"Attempt {attempt} verification: {sim['status']}.")
             if sha256_text(s_tb.read_text(encoding="utf-8")) != tb_hash:
                 raise RuntimeError("Reference testbench changed during simulation.")
 
@@ -461,17 +570,23 @@ def run_agent(
                     message=f"Candidate passed the explicit {PASS_MARKER} check. Saved as {fixed.name}.",
                     final_rtl=current, wave_before=before["traces"],
                     wave_after=after["traces"], baseline_status=baseline["status"],
-                    final_status="PASS",
+                    final_status="PASS", tb_warnings=tb_warnings,
                 )
 
         message = (
             f"AI repair unavailable: {api_error}" if api_error else
-            f"Repair attempts ended without a verified pass. Final simulator status: {sim['status']}.\n{sim['output']}"
+            f"Repair attempts ended without a verified pass. Final simulator status: {sim['status']}.\n\n{sim['output']}"
         )
         if sim["status"] == "INCONCLUSIVE":
             message += (
                 f"\n\nThe testbench did not emit {PASS_MARKER}. A clean simulator exit "
                 "alone is not proof of correctness."
+            )
+        if tb_warnings:
+            message += (
+                "\n\n**Possible testbench issues detected:**\n- "
+                + "\n- ".join(tb_warnings)
+                + "\n\nSwitch to **Audit & Fix Testbench (Step 1)** in the sidebar to repair and lock the testbench first."
             )
         return _result(
             tier="Tier 3 - Local diagnostics" if api_error else "Tier 2 - Repair not verified",
@@ -482,6 +597,7 @@ def run_agent(
             wave_before=before["traces"],
             wave_after=parse_vcd(sim.get("vcd_path"))["traces"],
             baseline_status=baseline["status"], final_status=sim["status"],
+            tb_warnings=tb_warnings,
         )
 
 
@@ -489,7 +605,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="RTL Guardian")
     parser.add_argument("--rtl", default="design.v")
     parser.add_argument("--tb", default="tb_design.v")
-    parser.add_argument("--mode", choices=["auto_fix", "tutor"], default="auto_fix")
+    parser.add_argument("--mode", choices=["auto_fix", "tutor", "tb_audit"], default="auto_fix")
     parser.add_argument("--max-attempts", type=int, default=3)
     parser.add_argument("--model", default="auto")
     args = parser.parse_args()

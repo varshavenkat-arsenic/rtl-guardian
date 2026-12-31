@@ -18,10 +18,20 @@ st.set_page_config(
     layout="wide",
 )
 
+MODE_OPTIONS = [
+    "Auto-Fix RTL (Locked TB)",
+    "Audit & Fix Testbench (Step 1)",
+    "Socratic Tutor (Lab Mentor)",
+]
+
 
 def safe_filename(name: str, fallback: str) -> str:
     clean = re.sub(r"[^A-Za-z0-9_.-]", "_", Path(str(name or fallback)).name)
     return clean if clean not in {"", ".", ".."} else fallback
+
+
+def escape_markdown_dollars(text: str) -> str:
+    return (text or "").replace("$", r"\$")
 
 
 def sync_api_key(sidebar_key: str) -> None:
@@ -115,27 +125,45 @@ DEFAULTS = {
     "result": None,
     "approved": False,
     "uploader_nonce": 0,
+    "tb_locked_banner": False,
 }
-
 for key, value in DEFAULTS.items():
     if key not in st.session_state:
         st.session_state[key] = value
+if "mode_radio" not in st.session_state:
+    st.session_state.mode_radio = MODE_OPTIONS[0]
+
+# Apply human-approved testbench BEFORE any keyed widgets are created
+if st.session_state.get("pending_tb_code") is not None:
+    st.session_state.tb_code = st.session_state.pop("pending_tb_code")
+    st.session_state.mode_radio = MODE_OPTIONS[0]
+    st.session_state.tb_locked_banner = True
+    st.session_state.result = None
 
 
 with st.sidebar:
     st.header("Agent controls")
     mode_label = st.radio(
         "Verification mode",
-        ["Auto-Fix (Closed-Loop)", "Socratic Tutor (Lab Mentor)"],
+        MODE_OPTIONS,
+        key="mode_radio",
     )
-    mode = "auto_fix" if mode_label.startswith("Auto-Fix") else "tutor"
-    max_attempts = st.slider("Maximum repair attempts", 1, 5, 3)
+    if mode_label.startswith("Auto-Fix"):
+        mode = "auto_fix"
+    elif mode_label.startswith("Audit"):
+        mode = "tb_audit"
+    else:
+        mode = "tutor"
+
+    max_attempts = st.slider(
+        "Maximum repair attempts", 1, 5, 3, disabled=(mode != "auto_fix")
+    )
 
     model_option = st.selectbox(
         "Gemini model",
         ["Auto (fallback chain)", *DEFAULT_MODELS],
         index=0,
-        help="Automatically switches to the next Gemini model if one hits its free-tier quota.",
+        help="Automatically switches to the next Gemini model if one hits quota or is unavailable.",
     )
     selected_model = "auto" if model_option.startswith("Auto") else model_option
 
@@ -153,27 +181,35 @@ with st.sidebar:
     st.divider()
     fpga_part = st.text_input("Vivado FPGA part", value="xc7z020clg400-1")
     st.caption(
-        "A verified PASS requires the reference testbench to print "
-        "`RTL_GUARDIAN_PASS` after all checks succeed."
+        "Workflow: Use **Audit & Fix Testbench** first if your testbench has bugs, "
+        "click **Apply & Lock**, then run **Auto-Fix RTL**."
     )
 
 
 st.title("⚡ RTL Guardian")
 st.caption(
     "AI-assisted Verilog debugging with Icarus Verilog simulation, "
-    "locked reference-testbench integrity, and waveform inspection."
+    "human-approved testbench auditing, SHA-256 testbench lock, and waveform inspection."
 )
 
 left, right = st.columns([1.0, 1.35], gap="large")
 
 with left:
     st.subheader("1. RTL and reference testbench")
+    if st.session_state.get("tb_locked_banner"):
+        st.success(
+            "Clean testbench applied & locked! Click **Verify & run agent** to repair the RTL."
+        )
+
     clear_col, run_col = st.columns(2)
     with clear_col:
         clear_clicked = st.button("Clear workspace", use_container_width=True)
     with run_col:
+        run_label = (
+            "Audit & fix testbench" if mode == "tb_audit" else "Verify & run agent"
+        )
         run_clicked = st.button(
-            "Verify & run agent", type="primary", use_container_width=True
+            run_label, type="primary", use_container_width=True
         )
 
     if clear_clicked:
@@ -223,10 +259,8 @@ with left:
             label_visibility="collapsed",
         )
         st.caption(
-            "The agent does not edit the reference testbench during a run. "
-            "Changing it here changes the reference for the next run."
+            "During Auto-Fix RTL, the reference testbench is SHA-256 locked and never modified."
         )
-
 
 
 if run_clicked:
@@ -235,6 +269,7 @@ if run_clicked:
         st.error("Provide both RTL and a reference testbench before running.")
     else:
         st.session_state.approved = False
+        st.session_state.tb_locked_banner = False
         rtl_name = safe_filename(st.session_state.rtl_name, "design.v")
         tb_name = safe_filename(st.session_state.tb_name, "tb_design.v")
         with st.status("Running RTL Guardian...", expanded=True) as status:
@@ -260,11 +295,15 @@ if run_clicked:
                             artifacts[name] = artifact_path.read_bytes()
                     result["artifact_data"] = artifacts
                     result["source_rtl_name"] = rtl_name
+                    result["source_tb_name"] = tb_name
                     st.session_state.result = result
+                ok = result["passed"] or (
+                    result.get("mode") == "tb_audit" and result.get("tb_compile_ok")
+                )
                 status.update(
                     label=f"Finished: {result['tier']}",
-                    state="complete" if result["passed"] else "error",
-                    expanded=not result["passed"],
+                    state="complete" if ok else "error",
+                    expanded=not ok,
                 )
             except Exception as exc:
                 status.update(label="Pipeline error", state="error", expanded=True)
@@ -276,6 +315,67 @@ with right:
     result = st.session_state.result
     if result is None:
         st.info("Add RTL and a reference testbench, then run the agent.")
+    elif result.get("mode") == "tb_audit":
+        m1, m2, m3 = st.columns(3)
+        m1.metric("TB check", result.get("final_status", "TB READY"))
+        m2.metric("AI model", result.get("model_used", "none"))
+        m3.metric("Issues found", str(len(result.get("tb_warnings", []))))
+
+        if result.get("tb_compile_ok"):
+            st.success(result["tier"])
+        else:
+            st.error(result["tier"])
+
+        if result.get("tb_warnings"):
+            st.warning(
+                "Static testbench warnings:\n- "
+                + "\n- ".join(escape_markdown_dollars(w) for w in result["tb_warnings"])
+            )
+
+        proposed_tb = result.get("proposed_tb", "")
+        if proposed_tb:
+            btn_col, dl_col = st.columns(2)
+            with btn_col:
+                if st.button(
+                    "Apply & Lock as Reference TB",
+                    type="primary",
+                    use_container_width=True,
+                ):
+                    st.session_state.pending_tb_code = proposed_tb
+                    st.rerun()
+            with dl_col:
+                tb_fixed_name = f"{Path(result.get('source_tb_name', 'tb_design.v')).stem}_clean.v"
+                st.download_button(
+                    "Download clean testbench",
+                    data=proposed_tb,
+                    file_name=tb_fixed_name,
+                    mime="text/plain",
+                    use_container_width=True,
+                )
+
+        st.markdown("### Audit report")
+        st.markdown(escape_markdown_dollars(result.get("message", "")))
+
+        tb_code_tab, tb_diff_tab, tb_comp_tab = st.tabs(
+            ["Proposed testbench", "Testbench diff", "Compile check"]
+        )
+        with tb_code_tab:
+            if proposed_tb:
+                st.code(proposed_tb, language="verilog")
+            else:
+                st.info("No repaired testbench code was returned.")
+        with tb_diff_tab:
+            if result.get("diff"):
+                st.code(result["diff"], language="diff")
+            else:
+                st.info("No testbench diff available.")
+        with tb_comp_tab:
+            st.code(result.get("tb_compile_output", ""), language="text")
+            if result.get("proposed_tb_warnings"):
+                st.warning(
+                    "Remaining warnings on proposed TB:\n- "
+                    + "\n- ".join(escape_markdown_dollars(w) for w in result["proposed_tb_warnings"])
+                )
     else:
         m1, m2, m3 = st.columns(3)
         m1.metric("Result", "PASS" if result["passed"] else result.get("final_status", "NOT VERIFIED"))
@@ -289,7 +389,7 @@ with right:
 
         st.caption(f"Reference testbench SHA-256: `{result.get('tb_sha256', '')}`")
         st.markdown("### Agent report")
-        st.markdown(result.get("message", ""))
+        st.markdown(escape_markdown_dollars(result.get("message", "")))
 
         if result.get("mode") == "tutor":
             fig = plot_waveform(result.get("wave_before", {}), "Baseline waveform")
@@ -330,7 +430,7 @@ with right:
                     )
                     with st.expander(heading, expanded=True):
                         if entry.get("reasoning"):
-                            st.markdown(entry["reasoning"])
+                            st.markdown(escape_markdown_dollars(entry["reasoning"]))
                         if entry.get("verification_status"):
                             st.write(f"Verification: **{entry['verification_status']}**")
                         output = entry.get("post_output") or entry.get("output") or entry.get("status")
