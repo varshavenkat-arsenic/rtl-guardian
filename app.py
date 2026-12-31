@@ -191,28 +191,39 @@ with left_col:
             placeholder="Upload a testbench file above or paste your Verilog testbench here...",
             label_visibility="collapsed",
         )
-
 if run_clicked:
     if not st.session_state.rtl_code.strip() or not st.session_state.tb_code.strip():
         st.error("Please upload or paste both your RTL design and your testbench before running.")
     else:
         st.session_state.approved = False
-        with st.spinner("Running sandboxed iverilog simulation & Gemini verification loop..."):
-            with tempfile.TemporaryDirectory(prefix="st_rtl_") as tmpdir:
-                tmp_path = Path(tmpdir)
-                rtl_file = tmp_path / st.session_state.rtl_name
-                tb_file = tmp_path / st.session_state.tb_name
-                rtl_file.write_text(st.session_state.rtl_code, encoding="utf-8")
-                tb_file.write_text(st.session_state.tb_code, encoding="utf-8")
+        with st.status("Running verification pipeline...", expanded=True) as status_box:
+            try:
+                with tempfile.TemporaryDirectory(prefix="st_rtl_") as tmpdir:
+                    tmp_path = Path(tmpdir)
+                    rtl_file = tmp_path / st.session_state.rtl_name
+                    tb_file = tmp_path / st.session_state.tb_name
+                    rtl_file.write_text(st.session_state.rtl_code, encoding="utf-8")
+                    tb_file.write_text(st.session_state.tb_code, encoding="utf-8")
 
-                res = run_agent(
-                    rtl_path=rtl_file,
-                    tb_path=tb_file,
-                    mode=mode,
-                    max_attempts=max_attempts,
-                    save_artifacts_dir=tmp_path,
+                    res = run_agent(
+                        rtl_path=rtl_file,
+                        tb_path=tb_file,
+                        mode=mode,
+                        max_attempts=max_attempts,
+                        save_artifacts_dir=tmp_path,
+                        status_cb=lambda msg: status_box.write(msg),
+                    )
+                    st.session_state.result = res
+                status_box.update(
+                    label=f"Finished: {res['tier']}",
+                    state="complete" if res["passed"] else "error",
+                    expanded=not res["passed"],
                 )
-                st.session_state.result = res
+            except Exception as exc:
+                status_box.update(label="Pipeline error", state="error", expanded=True)
+                st.exception(exc)
+
+
 
 with right_col:
     st.subheader("2. Live Agent Execution & Verification Proof")
