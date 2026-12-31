@@ -1,3 +1,6 @@
+from __future__ import annotations
+"""RTL Guardian Streamlit interface. Run with: streamlit run app.py"""
+
 import os
 import re
 import tempfile
@@ -8,6 +11,7 @@ import streamlit as st
 
 from agent import run_agent
 
+
 st.set_page_config(
     page_title="RTL Guardian | Verilog AI Verification Agent",
     page_icon="⚡",
@@ -15,92 +19,81 @@ st.set_page_config(
 )
 
 
+def safe_filename(name: str, fallback: str) -> str:
+    clean = re.sub(r"[^A-Za-z0-9_.-]", "_", Path(str(name or fallback)).name)
+    return clean if clean not in {"", ".", ".."} else fallback
+
+
 def sync_api_key(sidebar_key: str) -> None:
     if sidebar_key.strip():
         os.environ["GEMINI_API_KEY"] = sidebar_key.strip()
-        return
-    if not os.getenv("GEMINI_API_KEY"):
+    elif not os.getenv("GEMINI_API_KEY"):
         try:
-            if "GEMINI_API_KEY" in st.secrets:
-                os.environ["GEMINI_API_KEY"] = st.secrets["GEMINI_API_KEY"]
+            value = st.secrets.get("GEMINI_API_KEY", "")
+            if value:
+                os.environ["GEMINI_API_KEY"] = str(value).strip()
         except Exception:
             pass
 
 
-def _to_float(val: str) -> float:
-    try:
-        return float(int(val))
-    except ValueError:
-        return 0.0
+def extract_top_module(code: str, fallback: str) -> str:
+    match = re.search(r"\bmodule\s+([A-Za-z_][A-Za-z0-9_$]*)", code)
+    return match.group(1) if match else fallback
 
 
-def extract_top_module(rtl_code: str, fallback_stem: str) -> str:
-    match = re.search(r"\bmodule\s+([A-Za-z_][A-Za-z0-9_$]*)", rtl_code)
-    return match.group(1) if match else fallback_stem
-
-
-def plot_waveform(traces: dict, title: str, accent_color: str):
+def plot_waveform(traces: dict, title: str):
     if not traces:
         return None
-
-    signals = [s for s in traces.keys() if s.lower() not in ("clk", "clock")][:6]
+    signals = [s for s in traces if s.lower() not in {"clk", "clock"}][:6]
     if not signals:
-        signals = list(traces.keys())[:6]
-    if not signals:
+        signals = list(traces)[:6]
+    if not any(traces.get(s) for s in signals):
         return None
 
-    all_times = [t for s in signals for t, _ in traces.get(s, [])]
-    if not all_times:
-        return None
-    max_t = max(all_times) + (10000 if max(all_times) >= 5000 else 10)
-    scale = 1000.0 if max_t >= 5000 else 1.0
-    unit = "ns" if scale == 1000.0 else "ticks"
+    fig, axes = plt.subplots(
+        len(signals), 1, figsize=(8, max(2, 1.5 * len(signals))),
+        sharex=True, squeeze=False,
+    )
+    axes = axes[:, 0]
+    fig.suptitle(title, fontsize=11, fontweight="bold")
+    end_time = max(t for sig in signals for t, _ in traces.get(sig, []))
+    end_time += max(1, end_time // 20)
+    levels = {"0": 0, "1": 1, "x": 2, "z": 3}
 
-    fig, axes = plt.subplots(len(signals), 1, figsize=(7, 1.45 * len(signals)), sharex=True)
-    if len(signals) == 1:
-        axes = [axes]
-
-    fig.patch.set_facecolor("#0e1117")
-    fig.suptitle(title, color="#f0f2f6", fontsize=11, fontweight="bold", y=0.99)
-
-    for ax, sig in zip(axes, signals):
-        ax.set_facecolor("#161b22")
-        events = traces.get(sig, [])
-        times = [t / scale for t, _ in events]
-        vals = [_to_float(v) for _, v in events]
+    for ax, signal in zip(axes, signals):
+        events = traces.get(signal, [])
+        times = [t for t, _ in events]
+        values = [levels.get(str(v).lower(), 2) for _, v in events]
         if times:
-            times.append(max_t / scale)
-            vals.append(vals[-1])
-        ax.step(times, vals, where="post", color=accent_color, linewidth=2.0)
-
-        ax.set_ylabel(sig, color="#c9d1d9", fontsize=8, rotation=0, labelpad=45, va="center")
-        ax.tick_params(colors="#8b949e", labelsize=7)
-        ax.grid(True, linestyle=":", alpha=0.25, color="#8b949e")
-        for spine in ax.spines.values():
-            spine.set_color("#30363d")
-
-    axes[-1].set_xlabel(f"Simulation Time ({unit})", color="#c9d1d9", fontsize=8)
-    fig.tight_layout(rect=[0, 0, 1, 0.96])
+            times.append(end_time)
+            values.append(values[-1])
+            ax.step(times, values, where="post", linewidth=1.7)
+        ax.set_yticks([0, 1, 2, 3], ["0", "1", "x", "z"])
+        ax.set_ylabel(signal, rotation=0, labelpad=38, va="center", fontsize=8)
+        ax.grid(True, linestyle=":", alpha=0.35)
+    axes[-1].set_xlabel("VCD time units (see testbench `timescale`)")
+    fig.tight_layout()
     return fig
 
 
-def make_vivado_tcl(rtl_filename: str, top_module: str) -> str:
+def make_vivado_tcl(rtl_filename: str, top_module: str, part: str) -> str:
+    rtl_filename = safe_filename(rtl_filename, "design_fixed.v")
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$]*", top_module):
+        raise ValueError("Invalid top module name.")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", part):
+        raise ValueError("Invalid FPGA part identifier.")
     return (
-        "# Auto-generated Vivado Synthesis & Bitstream Script\n"
+        "# RTL Guardian - Vivado build script\n"
         f"read_verilog ./{rtl_filename}\n"
-        f"synth_design -top {top_module} -part xc7z020clg400-1\n"
-        "opt_design\n"
-        "place_design\n"
-        "route_design\n"
+        f"synth_design -top {top_module} -part {part}\n"
+        "opt_design\nplace_design\nroute_design\n"
         f"report_timing_summary -file {top_module}_timing.rpt\n"
         f"report_utilization -file {top_module}_utilization.rpt\n"
-        f"write_bitstream -force {top_module}.bit\n"
-        "exit\n"
+        f"write_bitstream -force {top_module}.bit\nexit\n"
     )
 
 
-# --- SESSION STATE (Starts Clean) ---
-defaults = {
+DEFAULTS = {
     "rtl_name": "design.v",
     "rtl_code": "",
     "tb_name": "tb_design.v",
@@ -110,213 +103,266 @@ defaults = {
     "result": None,
     "approved": False,
 }
-for k, v in defaults.items():
-    if k not in st.session_state:
-        st.session_state[k] = v
+for key, value in DEFAULTS.items():
+    if key not in st.session_state:
+        st.session_state[key] = value
 
-# --- SIDEBAR CONTROLS ---
+
 with st.sidebar:
-    st.header("Agent Controls")
+    st.header("Agent controls")
     mode_label = st.radio(
-        "Verification Mode",
+        "Verification mode",
         ["Auto-Fix (Closed-Loop)", "Socratic Tutor (Lab Mentor)"],
-        index=0,
     )
     mode = "auto_fix" if mode_label.startswith("Auto-Fix") else "tutor"
-    max_attempts = st.slider("Max Repair Attempts", min_value=1, max_value=5, value=3)
-
+    max_attempts = st.slider("Maximum repair attempts", 1, 5, 3)
     st.divider()
-    api_input = st.text_input(
-        "Gemini API Key (optional if set in Secrets)",
+    api_key_input = st.text_input(
+        "Gemini API key (optional if in Secrets)",
         type="password",
-        placeholder="Paste key only if needed",
+        placeholder="Paste key for this session",
     )
-    sync_api_key(api_input)
-    if os.getenv("GEMINI_API_KEY"):
-        st.caption("API Key Status: Connected")
-    else:
-        st.caption("API Key Status: Not set (Tier 3 Offline Mode active)")
-
+    sync_api_key(api_key_input)
+    st.caption(
+        "Gemini: Connected" if os.getenv("GEMINI_API_KEY")
+        else "Gemini: not configured — local simulation diagnostics remain available"
+    )
     st.divider()
-    st.caption("Tip: Make sure your testbench prints `FAIL` or `ERROR` on mismatches and calls `$dumpfile(\"wave.vcd\")` for waveforms.")
+    fpga_part = st.text_input("Vivado FPGA part", value="xc7z020clg400-1")
+    st.caption(
+        "A verified PASS requires the reference testbench to print "
+        "`RTL_GUARDIAN_PASS` after all checks succeed."
+    )
 
-# --- HEADER ---
-st.title("⚡ RTL Guardian — Verilog AI Verification Agent")
-st.caption("Upload or paste any Verilog RTL + locked testbench for closed-loop Gemini debugging & Icarus Verilog verification.")
 
-left_col, right_col = st.columns([1.0, 1.35], gap="large")
+st.title("⚡ RTL Guardian")
+st.caption(
+    "AI-assisted Verilog debugging with Icarus Verilog simulation, "
+    "locked reference-testbench integrity, and waveform inspection."
+)
 
-with left_col:
-    st.subheader("1. Hardware Design & Locked Testbench")
+left, right = st.columns([1.0, 1.35], gap="large")
 
-    b1, b2 = st.columns(2)
-    with b1:
-        if st.button("Clear Workspace", use_container_width=True):
-            st.session_state.rtl_name = "design.v"
-            st.session_state.rtl_code = ""
-            st.session_state.tb_name = "tb_design.v"
-            st.session_state.tb_code = ""
-            st.session_state.result = None
-            st.session_state.approved = False
-            st.rerun()
-    with b2:
-        run_clicked = st.button("Verify & Run Agent", type="primary", use_container_width=True)
+with left:
+    st.subheader("1. RTL and reference testbench")
+    clear_col, run_col = st.columns(2)
+    with clear_col:
+        clear_clicked = st.button("Clear workspace", use_container_width=True)
+    with run_col:
+        run_clicked = st.button(
+            "Verify & run agent", type="primary", use_container_width=True
+        )
 
-    up_rtl = st.file_uploader("Upload RTL (.v / .sv)", type=["v", "sv"])
-    if up_rtl is not None and up_rtl.file_id != st.session_state.last_rtl_file:
-        st.session_state.last_rtl_file = up_rtl.file_id
-        st.session_state.rtl_name = up_rtl.name
-        st.session_state.rtl_code = up_rtl.getvalue().decode("utf-8", errors="ignore")
+    if clear_clicked:
+        for key, value in DEFAULTS.items():
+            st.session_state[key] = value
+        st.rerun()
 
-    up_tb = st.file_uploader("Upload Locked Testbench (_tb.v)", type=["v", "sv"])
-    if up_tb is not None and up_tb.file_id != st.session_state.last_tb_file:
-        st.session_state.last_tb_file = up_tb.file_id
-        st.session_state.tb_name = up_tb.name
-        st.session_state.tb_code = up_tb.getvalue().decode("utf-8", errors="ignore")
+    rtl_upload = st.file_uploader(
+        "Upload RTL (.v / .sv)", type=["v", "sv"], key="rtl_upload"
+    )
+    if rtl_upload and rtl_upload.file_id != st.session_state.last_rtl_file:
+        st.session_state.last_rtl_file = rtl_upload.file_id
+        st.session_state.rtl_name = safe_filename(rtl_upload.name, "design.v")
+        st.session_state.rtl_code = rtl_upload.getvalue().decode("utf-8", errors="replace")
 
-    t_rtl, t_tb = st.tabs([f"RTL: {st.session_state.rtl_name}", f"Locked TB: {st.session_state.tb_name}"])
-    with t_rtl:
+    tb_upload = st.file_uploader(
+        "Upload reference testbench (.v / .sv)", type=["v", "sv"], key="tb_upload"
+    )
+    if tb_upload and tb_upload.file_id != st.session_state.last_tb_file:
+        st.session_state.last_tb_file = tb_upload.file_id
+        st.session_state.tb_name = safe_filename(tb_upload.name, "tb_design.v")
+        st.session_state.tb_code = tb_upload.getvalue().decode("utf-8", errors="replace")
+
+    rtl_tab, tb_tab = st.tabs(["RTL source", "Reference testbench"])
+    with rtl_tab:
         st.session_state.rtl_code = st.text_area(
-            "RTL Source",
+            "RTL source code",
             value=st.session_state.rtl_code,
-            height=340,
-            placeholder="Upload a .v file above or paste your Verilog module here...",
+            height=330,
+            key="rtl_editor",
+            placeholder="Paste or upload your Verilog module...",
             label_visibility="collapsed",
         )
-    with t_tb:
+    with tb_tab:
         st.session_state.tb_code = st.text_area(
-            "Testbench Source",
+            "Reference testbench code",
             value=st.session_state.tb_code,
-            height=340,
-            placeholder="Upload a testbench file above or paste your Verilog testbench here...",
+            height=330,
+            key="tb_editor",
+            placeholder="Paste or upload your testbench...",
             label_visibility="collapsed",
         )
+        st.caption(
+            "The agent does not edit the reference testbench during a run. "
+            "Changing it here changes the reference for the next run."
+        )
+
+
 if run_clicked:
-    if not st.session_state.rtl_code.strip() or not st.session_state.tb_code.strip():
-        st.error("Please upload or paste both your RTL design and your testbench before running.")
+    rtl_code, tb_code = st.session_state.rtl_code, st.session_state.tb_code
+    if not rtl_code.strip() or not tb_code.strip():
+        st.error("Provide both RTL and a reference testbench before running.")
     else:
         st.session_state.approved = False
-        with st.status("Running verification pipeline...", expanded=True) as status_box:
+        rtl_name = safe_filename(st.session_state.rtl_name, "design.v")
+        tb_name = safe_filename(st.session_state.tb_name, "tb_design.v")
+        with st.status("Running RTL Guardian...", expanded=True) as status:
             try:
-                with tempfile.TemporaryDirectory(prefix="st_rtl_") as tmpdir:
-                    tmp_path = Path(tmpdir)
-                    rtl_file = tmp_path / st.session_state.rtl_name
-                    tb_file = tmp_path / st.session_state.tb_name
-                    rtl_file.write_text(st.session_state.rtl_code, encoding="utf-8")
-                    tb_file.write_text(st.session_state.tb_code, encoding="utf-8")
-
-                    res = run_agent(
+                with tempfile.TemporaryDirectory(prefix="rtl_guardian_ui_") as folder:
+                    workdir = Path(folder)
+                    rtl_file, tb_file = workdir / rtl_name, workdir / tb_name
+                    rtl_file.write_text(rtl_code, encoding="utf-8")
+                    tb_file.write_text(tb_code, encoding="utf-8")
+                    result = run_agent(
                         rtl_path=rtl_file,
                         tb_path=tb_file,
                         mode=mode,
                         max_attempts=max_attempts,
-                        save_artifacts_dir=tmp_path,
-                        status_cb=lambda msg: status_box.write(msg),
+                        save_artifacts_dir=workdir,
+                        status_cb=status.write,
                     )
-                    st.session_state.result = res
-                status_box.update(
-                    label=f"Finished: {res['tier']}",
-                    state="complete" if res["passed"] else "error",
-                    expanded=not res["passed"],
+                    artifacts = {}
+                    for name in ("wave_before.vcd", "wave_after.vcd"):
+                        artifact_path = workdir / name
+                        if artifact_path.is_file():
+                            artifacts[name] = artifact_path.read_bytes()
+                    result["artifact_data"] = artifacts
+                    result["source_rtl_name"] = rtl_name
+                    st.session_state.result = result
+                status.update(
+                    label=f"Finished: {result['tier']}",
+                    state="complete" if result["passed"] else "error",
+                    expanded=not result["passed"],
                 )
             except Exception as exc:
-                status_box.update(label="Pipeline error", state="error", expanded=True)
+                status.update(label="Pipeline error", state="error", expanded=True)
                 st.exception(exc)
 
 
-
-with right_col:
-    st.subheader("2. Live Agent Execution & Verification Proof")
-    res = st.session_state.result
-
-    if res is None:
-        st.info("Upload or paste your Verilog RTL and testbench on the left, then click **Verify & Run Agent**.")
+with right:
+    st.subheader("2. Verification result")
+    result = st.session_state.result
+    if result is None:
+        st.info("Add RTL and a reference testbench, then run the agent.")
     else:
         m1, m2, m3 = st.columns(3)
-        m1.metric("Outcome", "PASSED" if res["passed"] else res["mode"].upper())
-        m2.metric("Model / Fallback", res["model_used"])
-        m3.metric("Attempts", str(res["attempts"]))
+        m1.metric("Result", "PASS" if result["passed"] else result.get("final_status", "NOT VERIFIED"))
+        m2.metric("AI model", result.get("model_used", "none"))
+        m3.metric("Repair attempts", str(result.get("attempts", 0)))
 
-        if res["passed"]:
-            st.success(f"**{res['tier']}** | Testbench Locked (SHA-256: `{res['tb_sha256']}...`)")
-        elif res["mode"] == "tutor":
-            st.warning(f"**{res['tier']}** | Testbench Locked (SHA-256: `{res['tb_sha256']}...`)")
+        if result["passed"]:
+            st.success(result["tier"])
         else:
-            st.error(f"**{res['tier']}** | Testbench Locked (SHA-256: `{res['tb_sha256']}...`)")
+            st.warning(f"{result['tier']} — no verified repair was established.")
 
-        if res["mode"] == "tutor":
-            st.markdown("### Socratic Tutor Feedback (No Code Spoiled)")
-            st.markdown(res["message"])
-            if res.get("wave_before"):
-                fig_b = plot_waveform(res["wave_before"], "Broken Baseline Waveform (wave.vcd)", "#ef4444")
-                if fig_b:
-                    st.pyplot(fig_b)
-                    plt.close(fig_b)
+        st.caption(f"Reference testbench SHA-256: `{result.get('tb_sha256', '')}`")
+        st.markdown("### Agent report")
+        st.markdown(result.get("message", ""))
+
+        if result.get("mode") == "tutor":
+            fig = plot_waveform(result.get("wave_before", {}), "Baseline waveform")
+            if fig:
+                st.pyplot(fig)
+                plt.close(fig)
         else:
-            tab_wave, tab_logs, tab_diff, tab_export = st.tabs(
-                ["Before / After Waveforms", "Agent Thought & Sim Logs", "Verified Diff", "Approve & Export"]
+            wave_tab, logs_tab, diff_tab, export_tab = st.tabs(
+                ["Waveforms", "Simulation logs", "RTL diff", "Approve & export"]
             )
-
-            with tab_wave:
-                w1, w2 = st.columns(2)
-                with w1:
-                    fig_b = plot_waveform(res.get("wave_before", {}), "BEFORE (Buggy Hardware)", "#ef4444")
-                    if fig_b:
-                        st.pyplot(fig_b)
-                        plt.close(fig_b)
+            with wave_tab:
+                col_a, col_b = st.columns(2)
+                with col_a:
+                    fig = plot_waveform(result.get("wave_before", {}), "Before repair")
+                    if fig:
+                        st.pyplot(fig)
+                        plt.close(fig)
                     else:
-                        st.caption("No baseline VCD waveform captured.")
-                with w2:
-                    fig_a = plot_waveform(res.get("wave_after", {}), "AFTER (Verified Fix)", "#22c55e")
-                    if fig_a:
-                        st.pyplot(fig_a)
-                        plt.close(fig_a)
+                        st.info("No baseline waveform captured.")
+                with col_b:
+                    fig = plot_waveform(result.get("wave_after", {}), "After repair")
+                    if fig:
+                        st.pyplot(fig)
+                        plt.close(fig)
                     else:
-                        st.caption("Fix did not pass yet — check the Logs tab.")
+                        st.info("No final waveform captured.")
+                for name, data in result.get("artifact_data", {}).items():
+                    st.download_button(
+                        f"Download {name}", data=data,
+                        file_name=name, mime="text/plain",
+                    )
 
-            with tab_logs:
-                if res.get("logs"):
-                    for entry in res["logs"]:
-                        with st.expander(f"Attempt {entry.get('attempt', '?')} — {entry.get('model', res['model_used'])}", expanded=True):
-                            if entry.get("reasoning"):
-                                st.markdown(entry["reasoning"])
-                            sim_out = entry.get("post_output") or entry.get("output") or entry.get("status", "")
-                            if sim_out:
-                                st.code(sim_out, language="text")
-                st.markdown("### Summary / Diagnosis")
-                st.markdown(res["message"])
+            with logs_tab:
+                for entry in result.get("logs", []):
+                    heading = (
+                        f"Attempt {entry.get('attempt', '?')} — "
+                        f"{entry.get('model', entry.get('stage', 'local'))}"
+                    )
+                    with st.expander(heading, expanded=True):
+                        if entry.get("reasoning"):
+                            st.markdown(entry["reasoning"])
+                        if entry.get("verification_status"):
+                            st.write(f"Verification: **{entry['verification_status']}**")
+                        output = entry.get("post_output") or entry.get("output") or entry.get("status")
+                        if output:
+                            st.code(output, language="text")
 
-            with tab_diff:
-                if res.get("diff"):
-                    st.code(res["diff"], language="diff")
+            with diff_tab:
+                if result.get("diff"):
+                    st.code(result["diff"], language="diff")
                 else:
-                    st.info("No code diff generated.")
+                    st.info("No RTL changes generated.")
 
-            with tab_export:
-                if res["passed"]:
-                    if st.button("Approve Patch (Human-in-the-Loop)", type="primary"):
+            with export_tab:
+                if not result["passed"]:
+                    st.warning(
+                        "Export is locked because the candidate has not passed "
+                        "the reference testbench's explicit PASS marker."
+                    )
+                else:
+                    if st.button("Approve patch (human review)", type="primary"):
                         st.session_state.approved = True
                     if st.session_state.approved:
-                        st.success("Patch approved! Use the download buttons below to save your verified files.")
+                        st.success("Patch approved for download.")
 
-                    fixed_name = f"{Path(st.session_state.rtl_name).stem}_fixed.v"
-                    top_mod = extract_top_module(res["final_rtl"], Path(st.session_state.rtl_name).stem)
-                    c1, c2 = st.columns(2)
-                    with c1:
-                        st.download_button(
-                            "Download Verified RTL (.v)",
-                            data=res["final_rtl"],
-                            file_name=fixed_name,
-                            mime="text/plain",
-                            use_container_width=True,
-                        )
-                    with c2:
+                    rtl_name = result.get("source_rtl_name", "design.v")
+                    fixed_name = f"{Path(rtl_name).stem}_fixed.v"
+                    top = extract_top_module(result["final_rtl"], "design_top")
+                    try:
+                        tcl = make_vivado_tcl(fixed_name, top, fpga_part)
+                    except ValueError as exc:
+                        st.error(str(exc))
+                        tcl = ""
+
+                    st.download_button(
+                        "Download verified RTL",
+                        data=result["final_rtl"],
+                        file_name=fixed_name,
+                        mime="text/plain",
+                        disabled=not st.session_state.approved,
+                    )
+                    if tcl:
                         st.download_button(
                             "Download Vivado build.tcl",
-                            data=make_vivado_tcl(fixed_name, top_mod),
+                            data=tcl,
                             file_name="build.tcl",
                             mime="text/plain",
-                            use_container_width=True,
+                            disabled=not st.session_state.approved,
                         )
-                else:
-                    st.warning("Patch export unlocks only after all locked testbench assertions pass.")
+                    report = (
+                        "RTL Guardian verification report\n"
+                        f"Tier: {result['tier']}\n"
+                        f"Passed: {result['passed']}\n"
+                        f"Baseline status: {result.get('baseline_status')}\n"
+                        f"Final status: {result.get('final_status')}\n"
+                        f"Reference TB SHA-256: {result.get('tb_sha256')}\n"
+                        f"Model: {result.get('model_used')}\n"
+                        f"Attempts: {result.get('attempts')}\n\n"
+                        f"{result.get('message')}\n"
+                    )
+                    st.download_button(
+                        "Download verification report",
+                        data=report,
+                        file_name="rtl_guardian_report.txt",
+                        mime="text/plain",
+                        disabled=not st.session_state.approved,
+                    )
