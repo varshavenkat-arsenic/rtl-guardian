@@ -379,3 +379,4 @@ Ask exactly three guiding questions. State if evidence is insufficient.
 RTL:
 ```verilog
 {original}
+"""

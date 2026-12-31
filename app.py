@@ -1,10 +1,3 @@
-
-
----
-
-### 2. Replace `app.py` (`Ctrl + A` → Paste → `Ctrl + S`)
-
-```python
 from __future__ import annotations
 """RTL Guardian Streamlit interface. Run with: streamlit run app.py"""
 
