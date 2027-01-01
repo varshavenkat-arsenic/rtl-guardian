@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "RTL Guardian for EDA Playground",
+  "version": "1.0.0",
+  "description": "Autonomous Verilog verification and self-repair right inside EDA Playground.",
+  "content_scripts": [
+    {
+      "matches": [
+        "https://edaplayground.com/*",
+        "https://www.edaplayground.com/*"
+      ],
+      "js": ["content.js"],
+      "css": ["style.css"],
+      "world": "MAIN",
+      "run_at": "document_idle"
+    }
+  ]
+}

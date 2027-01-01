@@ -1,0 +1,43 @@
+#rg-fab {
+  position: fixed; right: 18px; bottom: 18px; z-index: 99999;
+  background: #1d4ed8; color: #ffffff; border: none; border-radius: 999px;
+  padding: 11px 18px; font: 600 13px/1 system-ui, sans-serif;
+  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.25); cursor: pointer;
+}
+#rg-fab:hover { background: #1e40af; }
+
+#rg-drawer {
+  position: fixed; top: 0; right: 0; width: 390px; max-width: 94vw; height: 100vh;
+  z-index: 100000; background: #ffffff; color: #0f172a;
+  border-left: 1px solid #cbd5e1; box-shadow: -8px 0 28px rgba(15, 23, 42, 0.2);
+  display: none; flex-direction: column; font-family: system-ui, sans-serif;
+}
+#rg-drawer.open { display: flex; }
+.rg-hdr {
+  display: flex; justify-content: space-between; align-items: center;
+  padding: 12px 14px; border-bottom: 1px solid #e2e8f0; background: #f8fafc;
+}
+.rg-body { padding: 12px 14px; overflow-y: auto; flex: 1; font-size: 13px; }
+.rg-lbl { display: block; font-size: 11px; font-weight: 700; color: #475569; margin: 8px 0 4px; }
+.rg-inp {
+  width: 100%; box-sizing: border-box; padding: 7px 9px;
+  border: 1px solid #cbd5e1; border-radius: 6px; font-size: 12px;
+}
+.rg-row { display: flex; gap: 8px; margin-top: 10px; }
+.rg-btn {
+  flex: 1; padding: 9px 10px; border-radius: 6px; border: 1px solid #cbd5e1;
+  background: #ffffff; color: #0f172a; font-weight: 600; font-size: 12px; cursor: pointer;
+}
+.rg-btn.primary { background: #1d4ed8; color: #ffffff; border-color: #1d4ed8; }
+.rg-btn.pass { background: #16a34a; color: #ffffff; border-color: #16a34a; }
+.rg-pre {
+  background: #0f172a; color: #e2e8f0; padding: 10px; border-radius: 6px;
+  font: 11px/1.4 ui-monospace, monospace; white-space: pre-wrap;
+  overflow-x: auto; max-height: 240px; margin-top: 8px;
+}
+.rg-badge {
+  padding: 7px 10px; border-radius: 6px; font-weight: 700; margin-top: 10px; font-size: 12px;
+}
+.rg-badge.pass { background: #dcfce7; color: #166534; }
+.rg-badge.fail { background: #fee2e2; color: #991b1b; }
+.rg-badge.info { background: #fef3c7; color: #92400e; }

@@ -5,3 +5,7 @@ __pycache__/
 *_fixed.v
 *_approved.v
 .streamlit/secrets.toml
+
+.env
+
+.vscode/
