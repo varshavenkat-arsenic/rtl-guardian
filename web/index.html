@@ -352,8 +352,9 @@
 
     // Settings persistence
     const savedApi = localStorage.getItem("rg_api_url") ||
-      (location.hostname === "localhost" || location.hostname === "127.0.0.1"
-        ? "http://127.0.0.1:8000" : "http://127.0.0.1:8000");
+  (location.hostname === "localhost" || location.hostname === "127.0.0.1"
+    ? "http://127.0.0.1:8000" : "https://rtl-guardian-production.up.railway.app");
+;
     $("apiUrl").value = savedApi;
     $("apiUrl").addEventListener("change", () => {
       localStorage.setItem("rg_api_url", getApiBase());
@@ -697,4 +698,5 @@
   </script>
 </body>
 </html>
+
 

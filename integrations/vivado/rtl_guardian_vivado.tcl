@@ -2,7 +2,7 @@
 # Setup in Vivado: Tools -> Custom Commands -> Customize Commands -> (+) Add Command
 # Set "Source Tcl file" to this file and check "Add to the toolbar".
 
-set api_url "http://127.0.0.1:8000"
+set api_url "[https://rtl-guardian-production.up.railway.app](https://rtl-guardian-production.up.railway.app)"
 if {[info exists ::env(RTL_GUARDIAN_API)] && $::env(RTL_GUARDIAN_API) ne ""} {
     set api_url $::env(RTL_GUARDIAN_API)
 }

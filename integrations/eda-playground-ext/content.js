@@ -27,7 +27,7 @@
     </div>
     <div class="rg-body">
       <label class="rg-lbl" for="rg-api">RTL Guardian API URL</label>
-      <input class="rg-inp" id="rg-api" value="http://127.0.0.1:8000" />
+      <input class="rg-inp" id="rg-api" value="[https://rtl-guardian-production.up.railway.app](https://rtl-guardian-production.up.railway.app)" />
       <label class="rg-lbl" for="rg-mode">Mode</label>
       <select class="rg-inp" id="rg-mode">
         <option value="auto_pilot">Auto-Pilot (Fix TB + RTL)</option>
@@ -49,7 +49,7 @@
   document.body.appendChild(drawer);
 
   const apiInput = drawer.querySelector("#rg-api");
-  apiInput.value = localStorage.getItem("rg_eda_api") || "http://127.0.0.1:8000";
+  apiInput.value = localStorage.getItem("rg_eda_api") || "[https://rtl-guardian-production.up.railway.app](https://rtl-guardian-production.up.railway.app)";
   apiInput.addEventListener("change", () => localStorage.setItem("rg_eda_api", apiInput.value.trim()));
 
   fab.addEventListener("click", () => drawer.classList.toggle("open"));
