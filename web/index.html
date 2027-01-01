@@ -1,0 +1,700 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RTL Guardian | Autonomous Verilog Agent</title>
+  <style>
+    :root {
+      --bg: #f8fafc; --surface: #ffffff; --ink: #0f172a; --muted: #475569;
+      --border: #cbd5e1; --accent: #1d4ed8; --accent-hover: #1e40af;
+      --pass-bg: #dcfce7; --pass-ink: #166534;
+      --fail-bg: #fee2e2; --fail-ink: #991b1b;
+      --warn-bg: #fef3c7; --warn-ink: #92400e;
+      --code-bg: #0f172a; --code-ink: #e2e8f0;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg); color: var(--ink); line-height: 1.45;
+    }
+    .wrap { max-width: 920px; margin: 0 auto; padding: 16px 14px 48px; }
+    header { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+    h1 { margin: 0; font-size: 1.45rem; letter-spacing: -0.02em; }
+    .sub { margin: 2px 0 0; color: var(--muted); font-size: 0.9rem; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px;
+      border-radius: 999px; font-size: 0.8rem; font-weight: 600;
+      border: 1px solid var(--border); background: var(--surface);
+    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: #94a3b8; }
+    .dot.ok { background: #16a34a; }
+    .dot.err { background: #dc2626; }
+
+    details.settings {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+      padding: 10px 14px; margin-bottom: 14px;
+    }
+    details.settings summary { cursor: pointer; font-weight: 600; font-size: 0.92rem; }
+    .grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 10px; }
+    @media (max-width: 640px) { .grid2 { grid-template-columns: 1fr; } }
+
+    label { display: block; font-size: 0.78rem; font-weight: 600; color: var(--muted); margin-bottom: 4px; }
+    input, select, textarea {
+      width: 100%; padding: 9px 10px; border: 1px solid var(--border); border-radius: 8px;
+      font: inherit; font-size: 0.92rem; background: var(--surface); color: var(--ink);
+    }
+    textarea { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.84rem; resize: vertical; }
+    textarea.prose { font-family: inherit; font-size: 0.94rem; }
+
+    .card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+      padding: 14px; margin-bottom: 16px;
+    }
+    .tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--border); margin-bottom: 12px; overflow-x: auto; }
+    .tab-btn {
+      border: none; background: transparent; padding: 10px 12px; cursor: pointer;
+      font-weight: 600; font-size: 0.88rem; color: var(--muted); border-bottom: 2px solid transparent;
+      white-space: nowrap; min-height: 42px;
+    }
+    .tab-btn.active { color: var(--accent); border-bottom-color: var(--accent); }
+    .pane { display: none; }
+    .pane.active { display: block; }
+
+    .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .btn {
+      display: inline-flex; justify-content: center; align-items: center; gap: 6px;
+      min-height: 44px; padding: 0 16px; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--surface); color: var(--ink); font-weight: 600; font-size: 0.92rem;
+      cursor: pointer; text-decoration: none;
+    }
+    .btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+    .btn.primary:hover { background: var(--accent-hover); }
+    .btn.small { min-height: 36px; padding: 0 11px; font-size: 0.82rem; }
+    .btn.grow { flex: 1 1 180px; }
+    .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+
+    .presets { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+    .metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin-bottom: 12px; }
+    @media (max-width: 640px) { .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    .metric {
+      border: 1px solid var(--border); border-radius: 10px; padding: 10px; background: var(--bg);
+    }
+    .metric .k { font-size: 0.72rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .metric .v { font-size: 0.98rem; font-weight: 700; margin-top: 2px; word-break: break-word; }
+
+    .banner { padding: 10px 12px; border-radius: 8px; font-weight: 600; font-size: 0.9rem; margin-bottom: 10px; }
+    .banner.pass { background: var(--pass-bg); color: var(--pass-ink); }
+    .banner.fail { background: var(--fail-bg); color: var(--fail-ink); }
+    .banner.warn { background: var(--warn-bg); color: var(--warn-ink); }
+
+    pre.code {
+      background: var(--code-bg); color: var(--code-ink); padding: 12px; border-radius: 8px;
+      overflow-x: auto; font-size: 0.8rem; line-height: 1.45; margin: 8px 0; max-height: 380px;
+    }
+    .diff-add { color: #86efac; }
+    .diff-del { color: #fca5a5; }
+    .diff-hdr { color: #93c5fd; }
+    canvas.wave {
+      width: 100%; border: 1px solid var(--border); border-radius: 8px;
+      background: #ffffff; display: block; margin-top: 8px;
+    }
+    .hist-item {
+      display: flex; justify-content: space-between; align-items: center; gap: 10px;
+      padding: 10px 0; border-bottom: 1px solid var(--border);
+    }
+    .hist-item:last-child { border-bottom: none; }
+    .muted { color: var(--muted); font-size: 0.84rem; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>⚡ RTL Guardian</h1>
+        <p class="sub">Autonomous Spec-to-RTL &amp; Verilog Verification Agent</p>
+      </div>
+      <div class="pill" id="apiStatus">
+        <span class="dot" id="apiDot"></span>
+        <span id="apiText">Checking API…</span>
+      </div>
+    </header>
+
+    <details class="settings">
+      <summary>⚙️ API &amp; Agent Settings</summary>
+      <div class="grid2">
+        <div>
+          <label for="apiUrl">Backend API URL</label>
+          <input id="apiUrl" type="url" placeholder="http://127.0.0.1:8000" />
+        </div>
+        <div>
+          <label for="modelSelect">LLM Model</label>
+          <select id="modelSelect">
+            <option value="auto">Auto (Groq fast → Gemini deep)</option>
+          </select>
+        </div>
+        <div>
+          <label for="repairMode">Upload / Repair Mode</label>
+          <select id="repairMode">
+            <option value="auto_pilot">Auto-Pilot (1-Click Fix &amp; Verify)</option>
+            <option value="auto_fix">Strict Mode (Locked User TB Only)</option>
+            <option value="tutor">Socratic Tutor (Lab Mentor)</option>
+          </select>
+        </div>
+        <div>
+          <label for="maxAttempts">Max Self-Repair Attempts</label>
+          <select id="maxAttempts">
+            <option value="2">2</option>
+            <option value="3" selected>3</option>
+            <option value="4">4</option>
+            <option value="5">5</option>
+          </select>
+        </div>
+        <div>
+          <label for="fpgaPart">Vivado FPGA Part</label>
+          <input id="fpgaPart" value="xc7z020clg400-1" />
+        </div>
+        <div>
+          <label for="groqKey">Groq API Key (optional override)</label>
+          <input id="groqKey" type="password" placeholder="Uses backend env if blank" />
+        </div>
+        <div>
+          <label for="geminiKey">Gemini API Key (optional override)</label>
+          <input id="geminiKey" type="password" placeholder="Uses backend env if blank" />
+        </div>
+        <div style="display:flex;align-items:flex-end;">
+          <button class="btn small" type="button" id="pingBtn">Test API Connection</button>
+        </div>
+      </div>
+    </details>
+
+    <div class="card">
+      <div class="tabs" data-group="workflow">
+        <button class="tab-btn active" data-target="wf-spec">✨ Design from Spec</button>
+        <button class="tab-btn" data-target="wf-upload">🔧 Repair Existing RTL</button>
+      </div>
+
+      <div class="pane active" id="wf-spec">
+        <div class="presets">
+          <button class="btn small" type="button" data-preset="counter">8-bit Up/Down Counter</button>
+          <button class="btn small" type="button" data-preset="alu">4-bit ALU</button>
+          <button class="btn small" type="button" data-preset="vending">Vending Machine FSM</button>
+        </div>
+        <label for="specText">Plain-English Circuit Specification</label>
+        <textarea id="specText" class="prose" rows="4" placeholder="Describe the digital circuit you want RTL Guardian to design, simulate, and verify..."></textarea>
+        <div class="row" style="margin-top:10px;">
+          <button class="btn primary grow" type="button" id="runSpecBtn">⚡ Generate, Verify &amp; Build</button>
+          <button class="btn" type="button" id="clearSpecBtn">Clear</button>
+        </div>
+      </div>
+
+      <div class="pane" id="wf-upload">
+        <div class="grid2" style="margin-top:0;margin-bottom:10px;">
+          <div>
+            <label for="rtlFile">Upload RTL (.v / .sv)</label>
+            <input id="rtlFile" type="file" accept=".v,.sv,.txt" />
+          </div>
+          <div>
+            <label for="tbFile">Upload Testbench (optional in Auto-Pilot)</label>
+            <input id="tbFile" type="file" accept=".v,.sv,.txt" />
+          </div>
+        </div>
+        <div class="grid2" style="margin-top:0;">
+          <div>
+            <label for="rtlCode">RTL Code (<span id="rtlNameLabel">design.v</span>)</label>
+            <textarea id="rtlCode" rows="8" placeholder="Paste or upload your Verilog module..."></textarea>
+          </div>
+          <div>
+            <label for="tbCode">Testbench Code (<span id="tbNameLabel">tb_design.v</span>)</label>
+            <textarea id="tbCode" rows="8" placeholder="Paste testbench or leave blank in Auto-Pilot..."></textarea>
+          </div>
+        </div>
+        <div class="row" style="margin-top:10px;">
+          <button class="btn primary grow" type="button" id="runUploadBtn">⚡ Fix &amp; Verify</button>
+          <button class="btn" type="button" id="clearUploadBtn">Clear</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="tabs" data-group="bottom">
+        <button class="tab-btn active" data-target="out-result">📊 Verification Result</button>
+        <button class="tab-btn" data-target="out-history" id="histTabBtn">🕒 Saved History</button>
+      </div>
+
+      <div class="pane active" id="out-result">
+        <div id="resultEmpty" class="muted">Submit a specification or Verilog module above to start an autonomous verification job.</div>
+
+        <div id="resultRunning" style="display:none;">
+          <div class="banner warn" id="runningBanner">Running in background — safe to switch tabs or lock your phone.</div>
+          <pre class="code" id="liveLog"></pre>
+        </div>
+
+        <div id="resultDone" style="display:none;">
+          <div class="metrics" id="metricCards"></div>
+          <div class="banner" id="tierBanner"></div>
+          <div class="row" style="margin-bottom:10px;">
+            <a class="btn primary grow" id="zipDownloadBtn" style="display:none;" target="_blank" rel="noopener">⬇️ Download All Verified Files (.zip)</a>
+          </div>
+          <p class="muted" id="metaLine"></p>
+          <p id="summaryMsg" style="white-space:pre-wrap;font-size:0.9rem;"></p>
+
+          <div class="tabs" data-group="details">
+            <button class="tab-btn active" data-target="det-wave">Waveforms</button>
+            <button class="tab-btn" data-target="det-code">Verified Code</button>
+            <button class="tab-btn" data-target="det-diff">Diffs</button>
+            <button class="tab-btn" data-target="det-logs">Logs</button>
+          </div>
+
+          <div class="pane active" id="det-wave">
+            <div class="row">
+              <button class="btn small primary" type="button" id="showAfterWave">Final Waveform</button>
+              <button class="btn small" type="button" id="showBeforeWave">Baseline Waveform</button>
+            </div>
+            <div id="waveEmpty" class="muted" style="margin-top:8px;display:none;">No waveform signals captured for this view.</div>
+            <canvas id="waveCanvas" class="wave" height="240"></canvas>
+          </div>
+
+          <div class="pane" id="det-code">
+            <div class="row" style="justify-content:space-between;">
+              <strong id="finalRtlTitle">design.v</strong>
+              <button class="btn small" type="button" id="copyRtlBtn">Copy RTL</button>
+            </div>
+            <pre class="code" id="finalRtlCode"></pre>
+            <div class="row" style="justify-content:space-between;margin-top:10px;">
+              <strong id="finalTbTitle">tb_design.v</strong>
+              <button class="btn small" type="button" id="copyTbBtn">Copy Testbench</button>
+            </div>
+            <pre class="code" id="finalTbCode"></pre>
+          </div>
+
+          <div class="pane" id="det-diff">
+            <strong>RTL Diff</strong>
+            <pre class="code" id="rtlDiffBox"></pre>
+            <strong>Testbench Diff</strong>
+            <pre class="code" id="tbDiffBox"></pre>
+          </div>
+
+          <div class="pane" id="det-logs">
+            <strong>Pipeline Timeline</strong>
+            <pre class="code" id="timelineBox"></pre>
+            <div id="attemptLogs"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="pane" id="out-history">
+        <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+          <span class="muted">Recent runs stored on your backend</span>
+          <button class="btn small" type="button" id="refreshHistBtn">Refresh</button>
+        </div>
+        <div id="historyList" class="muted">Loading…</div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const PRESETS = {
+      counter: "Design an 8-bit synchronous up/down counter named counter8 with clk, active-low synchronous reset rst_n, enable en, direction up_down (1=up, 0=down), 8-bit output count, and terminal count tc (1 when count==8'hFF while up_down==1, or count==8'h00 while up_down==0). Hold count when en==0 and wrap naturally between 255 and 0.",
+      alu: "Design a combinational 4-bit ALU named alu4 with inputs a[3:0], b[3:0], op[2:0] (000=ADD, 001=SUB, 010=AND, 011=OR, 100=XOR, 101=NOT a, 110=SHL a by 1, 111=SHR a by 1), outputs y[3:0], carry_out, and zero flag (1 when y==0).",
+      vending: "Design a synchronous Moore FSM vending machine named vending_fsm with clk, active-low synchronous reset rst_n, 1-cycle coin pulses coin_5 (Rs 5) and coin_10 (Rs 10). Item costs Rs 15: assert dispense=1 for one clock cycle when total reaches Rs 15 or Rs 20, and assert change_5=1 along with dispense when total reaches Rs 20, then reset balance to 0."
+    };
+
+    const $ = (id) => document.getElementById(id);
+    let currentJobId = "";
+    let pollTimer = null;
+    let lastResult = null;
+    let activeWaveKey = "wave_after";
+    let rtlFileName = "design.v";
+    let tbFileName = "tb_design.v";
+
+    function getApiBase() {
+      return ($("apiUrl").value || "http://127.0.0.1:8000").trim().replace(/\/+$/, "");
+    }
+
+    // Tab switching
+    document.querySelectorAll(".tabs").forEach((bar) => {
+      bar.addEventListener("click", (e) => {
+        const btn = e.target.closest(".tab-btn");
+        if (!btn) return;
+        bar.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        const targets = [...bar.querySelectorAll(".tab-btn")].map((b) => b.dataset.target);
+        targets.forEach((id) => {
+          const el = $(id);
+          if (el) el.classList.toggle("active", id === btn.dataset.target);
+        });
+        if (btn.dataset.target === "out-history") loadHistory();
+        if (btn.dataset.target === "det-wave" && lastResult) renderWaveform(lastResult[activeWaveKey]);
+      });
+    });
+
+    // Presets
+    document.querySelectorAll("[data-preset]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        $("specText").value = PRESETS[btn.dataset.preset] || "";
+      });
+    });
+
+    // File uploads
+    function wireUpload(inputId, codeId, labelId, isRtl) {
+      $(inputId).addEventListener("change", async (e) => {
+        const file = e.target.files[0];
+        if (!file) return;
+        const text = await file.text();
+        $(codeId).value = text;
+        $(labelId).textContent = file.name;
+        if (isRtl) rtlFileName = file.name; else tbFileName = file.name;
+      });
+    }
+    wireUpload("rtlFile", "rtlCode", "rtlNameLabel", true);
+    wireUpload("tbFile", "tbCode", "tbNameLabel", false);
+
+    // Settings persistence
+    const savedApi = localStorage.getItem("rg_api_url") ||
+      (location.hostname === "localhost" || location.hostname === "127.0.0.1"
+        ? "http://127.0.0.1:8000" : "http://127.0.0.1:8000");
+    $("apiUrl").value = savedApi;
+    $("apiUrl").addEventListener("change", () => {
+      localStorage.setItem("rg_api_url", getApiBase());
+      pingApi();
+    });
+
+    async function pingApi() {
+      const dot = $("apiDot"), txt = $("apiText");
+      dot.className = "dot"; txt.textContent = "Checking API…";
+      try {
+        const res = await fetch(`${getApiBase()}/health`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        dot.className = data.ok && data.iverilog ? "dot ok" : "dot err";
+        const llms = [data.groq_configured ? "Groq" : "", data.gemini_configured ? "Gemini" : ""].filter(Boolean).join(" + ") || "Local";
+        txt.textContent = data.iverilog ? `Online · ${llms}` : "iverilog missing";
+        const sel = $("modelSelect");
+        const prev = sel.value;
+        sel.innerHTML = '<option value="auto">Auto (Groq fast → Gemini deep)</option>';
+        (data.models || []).forEach((m) => {
+          const opt = document.createElement("option");
+          opt.value = m; opt.textContent = m;
+          sel.appendChild(opt);
+        });
+        if ([...sel.options].some((o) => o.value === prev)) sel.value = prev;
+      } catch (err) {
+        dot.className = "dot err";
+        txt.textContent = "API Offline";
+      }
+    }
+
+    function escapeHtml(s) {
+      return (s || "").replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+    }
+
+    function renderDiff(el, diffText) {
+      if (!diffText) { el.textContent = "No changes."; return; }
+      el.innerHTML = diffText.split("\n").map((line) => {
+        const esc = escapeHtml(line);
+        if (line.startsWith("+") && !line.startsWith("+++")) return `<span class="diff-add">${esc}</span>`;
+        if (line.startsWith("-") && !line.startsWith("---")) return `<span class="diff-del">${esc}</span>`;
+        if (line.startsWith("@@")) return `<span class="diff-hdr">${esc}</span>`;
+        return esc;
+      }).join("\n");
+    }
+
+    function renderWaveform(traces) {
+      const canvas = $("waveCanvas");
+      const empty = $("waveEmpty");
+      const keys = Object.keys(traces || {}).filter((k) => !/^(clk|clock)$/i.test(k)).slice(0, 6);
+      const signals = keys.length ? keys : Object.keys(traces || {}).slice(0, 6);
+      if (!signals.length) {
+        canvas.style.display = "none"; empty.style.display = "block"; return;
+      }
+      canvas.style.display = "block"; empty.style.display = "none";
+
+      const dpr = window.devicePixelRatio || 1;
+      const cssW = Math.max(300, canvas.parentElement.clientWidth - 2);
+      const rowH = 52, padL = 86, padR = 16, padT = 18, padB = 26;
+      const cssH = padT + signals.length * rowH + padB;
+      canvas.width = cssW * dpr; canvas.height = cssH * dpr;
+      canvas.style.height = cssH + "px";
+
+      const ctx = canvas.getContext("2d");
+      ctx.scale(dpr, dpr);
+      ctx.fillStyle = "#ffffff"; ctx.fillRect(0, 0, cssW, cssH);
+
+      let maxT = 1;
+      signals.forEach((s) => (traces[s] || []).forEach(([t]) => { if (t > maxT) maxT = t; }));
+      const endT = maxT + Math.max(1, Math.round(maxT * 0.08));
+      const plotW = cssW - padL - padR;
+      const xOf = (t) => padL + (t / endT) * plotW;
+
+      signals.forEach((sig, i) => {
+        const top = padT + i * rowH;
+        const hi = top + 10, lo = top + rowH - 12, mid = (hi + lo) / 2;
+        ctx.strokeStyle = "#e2e8f0"; ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.moveTo(padL, lo); ctx.lineTo(cssW - padR, lo); ctx.stroke();
+
+        ctx.fillStyle = "#0f172a"; ctx.font = "600 11px ui-monospace, monospace";
+        ctx.textAlign = "right"; ctx.textBaseline = "middle";
+        ctx.fillText(sig.slice(0, 11), padL - 8, mid);
+
+        const evs = traces[sig] || [];
+        if (!evs.length) return;
+        const isBit = evs.every(([, v]) => ["0", "1", "x", "z"].includes(String(v).toLowerCase()));
+
+        if (isBit) {
+          ctx.lineWidth = 2;
+          for (let j = 0; j < evs.length; j++) {
+            const [t, raw] = evs[j];
+            const nextT = j + 1 < evs.length ? evs[j + 1][0] : endT;
+            const v = String(raw).toLowerCase();
+            const y = v === "1" ? hi : v === "0" ? lo : mid;
+            ctx.strokeStyle = (v === "x" || v === "z") ? "#dc2626" : "#1d4ed8";
+            ctx.beginPath();
+            ctx.moveTo(xOf(t), y);
+            ctx.lineTo(xOf(nextT), y);
+            if (j + 1 < evs.length) {
+              const nv = String(evs[j + 1][1]).toLowerCase();
+              const ny = nv === "1" ? hi : nv === "0" ? lo : mid;
+              ctx.lineTo(xOf(nextT), ny);
+            }
+            ctx.stroke();
+          }
+        } else {
+          for (let j = 0; j < evs.length; j++) {
+            const [t, raw] = evs[j];
+            const nextT = j + 1 < evs.length ? evs[j + 1][0] : endT;
+            const x1 = xOf(t), x2 = xOf(nextT);
+            const isBad = /[xz]/i.test(String(raw));
+            ctx.fillStyle = isBad ? "#fee2e2" : "#eff6ff";
+            ctx.strokeStyle = isBad ? "#dc2626" : "#1d4ed8";
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            ctx.rect(x1, hi, Math.max(2, x2 - x1), lo - hi);
+            ctx.fill(); ctx.stroke();
+            if (x2 - x1 > 22) {
+              ctx.fillStyle = "#0f172a"; ctx.font = "11px ui-monospace, monospace";
+              ctx.textAlign = "center"; ctx.textBaseline = "middle";
+              ctx.fillText(String(raw), (x1 + x2) / 2, mid);
+            }
+          }
+        }
+      });
+
+      ctx.fillStyle = "#64748b"; ctx.font = "11px system-ui, sans-serif";
+      ctx.textAlign = "left"; ctx.fillText("t = 0", padL, cssH - 8);
+      ctx.textAlign = "right"; ctx.fillText(`t = ${endT}`, cssW - padR, cssH - 8);
+    }
+
+    function showJob(job) {
+      $("resultEmpty").style.display = "none";
+      if (job.status === "running") {
+        $("resultRunning").style.display = "block";
+        $("resultDone").style.display = "none";
+        $("runningBanner").textContent = `Job ${job.job_id} running in background — safe to switch tabs or lock your phone.`;
+        $("liveLog").textContent = (job.progress || []).join("\n");
+        return;
+      }
+      stopPolling();
+      $("resultRunning").style.display = "none";
+      $("resultDone").style.display = "block";
+
+      if (job.status === "error" || !job.result) {
+        $("metricCards").innerHTML = "";
+        $("tierBanner").className = "banner fail";
+        $("tierBanner").textContent = `Pipeline Error: ${job.error_text || "Unknown error"}`;
+        $("zipDownloadBtn").style.display = "none";
+        $("summaryMsg").textContent = (job.progress || []).join("\n");
+        return;
+      }
+
+      const r = job.result;
+      lastResult = r;
+      const pipe = r.generated_from_spec ? "Spec → RTL + TB" : (r.tb_generated ? "Auto TB" : (r.tb_repaired ? "Repaired TB" : "Locked TB"));
+      const cards = [
+        ["Result", r.passed ? "PASS" : (r.final_status || "FAIL")],
+        ["Model", r.model_used || "none"],
+        ["Self-Repairs", String(r.attempts || 0)],
+        ["Pipeline", pipe],
+      ];
+      $("metricCards").innerHTML = cards.map(([k, v]) =>
+        `<div class="metric"><div class="k">${k}</div><div class="v">${escapeHtml(v)}</div></div>`
+      ).join("");
+
+      const tb = $("tierBanner");
+      tb.className = `banner ${r.passed ? "pass" : (r.mode === "tutor" ? "warn" : "fail")}`;
+      tb.textContent = r.tier || (r.passed ? "Verified PASS" : "Not Verified");
+
+      const zipBtn = $("zipDownloadBtn");
+      if (r.passed) {
+        zipBtn.href = `${getApiBase()}/v1/jobs/${job.job_id}/bundle.zip`;
+        zipBtn.style.display = "inline-flex";
+      } else {
+        zipBtn.style.display = "none";
+      }
+
+      $("metaLine").textContent = `Job ${job.job_id} · Locked TB SHA-256: ${(r.tb_sha256 || "").slice(0, 16)}…`;
+      $("summaryMsg").textContent = r.message || "";
+
+      $("finalRtlTitle").textContent = r.source_rtl_name || "design.v";
+      $("finalRtlCode").textContent = r.final_rtl || "// No RTL";
+      $("finalTbTitle").textContent = r.source_tb_name || "tb_design.v";
+      $("finalTbCode").textContent = r.final_tb || "// No Testbench";
+      renderDiff($("rtlDiffBox"), r.diff);
+      renderDiff($("tbDiffBox"), r.tb_diff);
+
+      $("timelineBox").textContent = (job.progress || []).join("\n");
+      $("attemptLogs").innerHTML = (r.logs || []).map((entry) => `
+        <details style="margin-top:8px;">
+          <summary style="cursor:pointer;font-weight:600;">
+            Attempt ${entry.attempt ?? "?"} — ${escapeHtml(entry.model || entry.stage || "local")} (${escapeHtml(entry.verification_status || "LOG")})
+          </summary>
+          ${entry.reasoning ? `<p style="font-size:0.86rem;white-space:pre-wrap;">${escapeHtml(entry.reasoning)}</p>` : ""}
+          <pre class="code">${escapeHtml(entry.post_output || entry.output || entry.status || "")}</pre>
+        </details>
+      `).join("");
+
+      activeWaveKey = Object.keys(r.wave_after || {}).length ? "wave_after" : "wave_before";
+      updateWaveButtons();
+      renderWaveform(r[activeWaveKey]);
+    }
+
+    function updateWaveButtons() {
+      $("showAfterWave").classList.toggle("primary", activeWaveKey === "wave_after");
+      $("showBeforeWave").classList.toggle("primary", activeWaveKey === "wave_before");
+    }
+    $("showAfterWave").addEventListener("click", () => {
+      activeWaveKey = "wave_after"; updateWaveButtons();
+      if (lastResult) renderWaveform(lastResult.wave_after);
+    });
+    $("showBeforeWave").addEventListener("click", () => {
+      activeWaveKey = "wave_before"; updateWaveButtons();
+      if (lastResult) renderWaveform(lastResult.wave_before);
+    });
+
+    function stopPolling() {
+      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    }
+
+    async function fetchJobOnce(jobId) {
+      if (!jobId) return;
+      try {
+        const res = await fetch(`${getApiBase()}/v1/jobs/${jobId}`);
+        if (!res.ok) return;
+        const job = await res.json();
+        showJob(job);
+      } catch (_) {}
+    }
+
+    function startPolling(jobId) {
+      stopPolling();
+      currentJobId = jobId;
+      const url = new URL(location.href);
+      url.searchParams.set("job", jobId);
+      history.replaceState(null, "", url.toString());
+      fetchJobOnce(jobId);
+      pollTimer = setInterval(() => fetchJobOnce(jobId), 1600);
+    }
+
+    // Re-sync immediately when returning from another phone app or tab
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && currentJobId) fetchJobOnce(currentJobId);
+    });
+
+    async function submitJob(payload) {
+      $("resultEmpty").style.display = "none";
+      $("resultDone").style.display = "none";
+      $("resultRunning").style.display = "block";
+      $("liveLog").textContent = "Submitting job to RTL Guardian API…";
+      try {
+        const res = await fetch(`${getApiBase()}/v1/jobs`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+        const data = await res.json();
+        startPolling(data.job_id);
+      } catch (err) {
+        $("resultRunning").style.display = "none";
+        $("resultDone").style.display = "block";
+        $("tierBanner").className = "banner fail";
+        $("tierBanner").textContent = `Could not reach backend API: ${err.message}`;
+      }
+    }
+
+    function commonFields() {
+      return {
+        max_attempts: Number($("maxAttempts").value || 3),
+        model: $("modelSelect").value || "auto",
+        fpga_part: $("fpgaPart").value.trim() || "xc7z020clg400-1",
+        groq_api_key: $("groqKey").value.trim() || null,
+        gemini_api_key: $("geminiKey").value.trim() || null,
+      };
+    }
+
+    $("runSpecBtn").addEventListener("click", () => {
+      const spec = $("specText").value.trim();
+      if (spec.length < 8) { alert("Describe a circuit or tap a preset first."); return; }
+      submitJob({ mode: "design_from_spec", spec_text: spec, ...commonFields() });
+    });
+
+    $("runUploadBtn").addEventListener("click", () => {
+      const rtl = $("rtlCode").value;
+      const tb = $("tbCode").value;
+      const mode = $("repairMode").value;
+      if (!rtl.trim()) { alert("Upload or paste your RTL Verilog module first."); return; }
+      if (mode !== "auto_pilot" && !tb.trim()) { alert("Provide a testbench or use Auto-Pilot mode."); return; }
+      submitJob({
+        mode, rtl_name: rtlFileName, rtl_code: rtl,
+        tb_name: tbFileName, tb_code: tb, ...commonFields()
+      });
+    });
+
+    $("clearSpecBtn").addEventListener("click", () => { $("specText").value = ""; });
+    $("clearUploadBtn").addEventListener("click", () => {
+      $("rtlCode").value = ""; $("tbCode").value = "";
+      $("rtlFile").value = ""; $("tbFile").value = "";
+    });
+    $("copyRtlBtn").addEventListener("click", () => navigator.clipboard.writeText($("finalRtlCode").textContent));
+    $("copyTbBtn").addEventListener("click", () => navigator.clipboard.writeText($("finalTbCode").textContent));
+    $("pingBtn").addEventListener("click", pingApi);
+    $("refreshHistBtn").addEventListener("click", loadHistory);
+
+    async function loadHistory() {
+      const box = $("historyList");
+      box.textContent = "Loading…";
+      try {
+        const res = await fetch(`${getApiBase()}/v1/jobs?limit=20`);
+        const items = await res.json();
+        if (!items.length) { box.textContent = "No saved runs yet."; return; }
+        box.innerHTML = items.map((it) => `
+          <div class="hist-item">
+            <div>
+              <strong>${escapeHtml(it.rtl_name)}</strong> ·
+              <span>${it.passed ? "✅ PASS" : (it.status === "running" ? "⏳ RUNNING" : "⚠️ " + escapeHtml(it.final_status))}</span>
+              <div class="muted">Job ${it.job_id} · ${escapeHtml(it.model_used)} · ${escapeHtml(it.created_at)}</div>
+            </div>
+            <button class="btn small" type="button" data-open="${it.job_id}">Open</button>
+          </div>
+        `).join("");
+        box.querySelectorAll("[data-open]").forEach((b) => {
+          b.addEventListener("click", () => {
+            document.querySelector('[data-target="out-result"]').click();
+            startPolling(b.dataset.open);
+          });
+        });
+      } catch (err) {
+        box.textContent = `Could not load history: ${err.message}`;
+      }
+    }
+
+    pingApi();
+    const initialJob = new URLSearchParams(location.search).get("job");
+    if (initialJob) startPolling(initialJob);
+    window.addEventListener("resize", () => {
+      if (lastResult) renderWaveform(lastResult[activeWaveKey]);
+    });
+  </script>
+</body>
+</html>
+

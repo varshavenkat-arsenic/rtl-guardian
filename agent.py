@@ -1,15 +1,18 @@
 from __future__ import annotations
-"""RTL Guardian: AI-assisted RTL & Testbench verification agent."""
+"""RTL Guardian: dual-LLM (Groq + Gemini) Spec-to-RTL & RTL-repair engine."""
 
 import argparse
 import difflib
 import hashlib
+import json
 import os
 import re
 import shutil
 import subprocess
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -23,7 +26,13 @@ except ImportError:
 FENCE = chr(96) * 3
 PASS_MARKER = "RTL_GUARDIAN_PASS"
 FAIL_MARKER = "RTL_GUARDIAN_FAIL"
-DEFAULT_MODELS = [
+
+GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
+GROQ_MODELS = [
+    "groq/openai/gpt-oss-120b",
+    "groq/openai/gpt-oss-20b",
+]
+GEMINI_MODELS = [
     "gemini-helium",
     "gemini-3.6-flash",
     "gemini-4-hydrogen",
@@ -31,6 +40,8 @@ DEFAULT_MODELS = [
     "gemini-3.1-flash-lite",
     "gemini-3.8-flash",
 ]
+DEFAULT_MODELS = [*GROQ_MODELS, *GEMINI_MODELS]
+
 MAX_SOURCE_BYTES = 300_000
 MAX_VCD_LINES = 100_000
 MAX_VCD_SIGNALS = 24
@@ -47,7 +58,7 @@ def emit(cb, message: str) -> None:
 
 
 def sha256_text(value: str) -> str:
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+    return hashlib.sha256((value or "").encode("utf-8")).hexdigest()
 
 
 def safe_filename(name: str, fallback: str) -> str:
@@ -55,13 +66,44 @@ def safe_filename(name: str, fallback: str) -> str:
     return name if name not in {"", ".", ".."} else fallback
 
 
-def preflight_check(rtl: str, tb: str) -> list[str]:
+def strip_verilog_comments(code: str) -> str:
+    cleaned = re.sub(r"/\*.*?\*/", "", code or "", flags=re.S)
+    return re.sub(r"//.*", "", cleaned)
+
+
+def extract_module_name(code: str, fallback: str = "design") -> str:
+    match = re.search(r"\bmodule\s+([A-Za-z_][A-Za-z0-9_$]*)", strip_verilog_comments(code))
+    return match.group(1) if match else fallback
+
+
+def extract_module_header(code: str) -> str:
+    """Extract only the module port interface so the TB derives behavior from the spec."""
+    match = re.search(r"\bmodule\s+.*?;", code or "", flags=re.S)
+    if not match:
+        return "\n".join((code or "").splitlines()[:25])
+    header = match.group(0)
+    if not re.search(r"\b(input|output|inout)\b", header):
+        tail = (code or "")[match.end():]
+        port_lines = [
+            line for line in tail.splitlines()[:30]
+            if re.match(r"^\s*(input|output|inout|parameter|localparam)\b", line)
+        ]
+        if port_lines:
+            header += "\n" + "\n".join(port_lines)
+    return header
+
+
+def preflight_check(rtl: str, tb: str, mode: str, spec_text: str = "") -> list[str]:
     issues = []
     if not shutil.which("iverilog") or not shutil.which("vvp"):
         issues.append("Icarus Verilog (iverilog/vvp) is missing from PATH.")
+    if mode == "design_from_spec":
+        if len((spec_text or "").strip()) < 8:
+            issues.append("Enter a clear plain-English circuit specification first.")
+        return issues
     if not re.search(r"\bmodule\s+", rtl or ""):
         issues.append("RTL is empty or has no module declaration.")
-    if not re.search(r"\bmodule\s+", tb or ""):
+    if mode != "auto_pilot" and not re.search(r"\bmodule\s+", tb or ""):
         issues.append("Testbench is empty or has no module declaration.")
     if len((rtl or "").encode()) > MAX_SOURCE_BYTES:
         issues.append("RTL exceeds the source-size limit.")
@@ -71,9 +113,12 @@ def preflight_check(rtl: str, tb: str) -> list[str]:
 
 
 def audit_testbench_static(tb: str) -> list[str]:
-    cleaned = re.sub(r"/\*.*?\*/", "", tb or "", flags=re.S)
-    cleaned = re.sub(r"//.*", "", cleaned)
+    if not (tb or "").strip():
+        return ["No testbench provided."]
+    cleaned = strip_verilog_comments(tb)
     warnings = []
+    if not re.search(r"\bmodule\s+", cleaned):
+        warnings.append("Testbench has no module declaration.")
     if PASS_MARKER not in cleaned:
         warnings.append(
             f"Missing {PASS_MARKER} — a clean simulator exit alone is marked INCONCLUSIVE."
@@ -85,15 +130,73 @@ def audit_testbench_static(tb: str) -> list[str]:
             )
     if not re.search(r"\$(finish|stop)\b", cleaned):
         warnings.append("No $finish or $stop found; simulation may time out.")
+    if not re.search(r"\b(if|case|assert)\b", cleaned):
+        warnings.append("No self-checking conditional (if/assert) found in testbench.")
     return warnings
 
 
-def _find_vcd(workdir: Path) -> Optional[Path]:
-    preferred = workdir / "wave.vcd"
+def _find_vcd(workdir: Path, preferred_name: str = "wave.vcd") -> Optional[Path]:
+    preferred = workdir / preferred_name
     if preferred.is_file() and preferred.stat().st_size:
         return preferred
     candidates = [p for p in workdir.glob("*.vcd") if p.is_file() and p.stat().st_size]
     return max(candidates, key=lambda p: p.stat().st_mtime) if candidates else None
+
+
+def _has_waveform_events(parsed: dict) -> bool:
+    traces = parsed.get("traces", {})
+    return bool(traces) and any(len(events) > 0 for events in traces.values())
+
+
+def _capture_shadow_vcd(rtl_path: Path, tb_path: Path, workdir: Path) -> Optional[Path]:
+    """Read-only shadow pass to guarantee VCD capture without altering TB verification."""
+    shadow_dir = workdir / "_vcd_shadow"
+    shadow_dir.mkdir(exist_ok=True)
+    for old in shadow_dir.glob("*.vcd"):
+        try:
+            old.unlink()
+        except OSError:
+            pass
+
+    tb_text = tb_path.read_text(encoding="utf-8", errors="replace")
+    cleaned_tb = re.sub(
+        r"\$(?:dumpfile|dumpvars|dumpon|dumpoff|dumpall|dumplimit|dumpflush)\b[^;]*;",
+        "",
+        tb_text,
+    )
+    shadow_tb = shadow_dir / tb_path.name
+    shadow_tb.write_text(cleaned_tb, encoding="utf-8")
+
+    probe = shadow_dir / "_rtl_guardian_shadow_probe.v"
+    probe.write_text(
+        'module __rtl_guardian_shadow_probe;\n'
+        '  initial begin\n'
+        '    $dumpfile("shadow_wave.vcd");\n'
+        '    $dumpvars(0);\n'
+        '  end\n'
+        'endmodule\n',
+        encoding="utf-8",
+    )
+    sim_out = shadow_dir / "shadow.out"
+    try:
+        comp = subprocess.run(
+            ["iverilog", "-g2012", "-o", str(sim_out), str(rtl_path), str(shadow_tb), str(probe)],
+            cwd=str(shadow_dir), capture_output=True, text=True,
+            timeout=COMPILE_TIMEOUT, check=False,
+        )
+        if comp.returncode != 0:
+            return None
+        subprocess.run(
+            ["vvp", str(sim_out)],
+            cwd=str(shadow_dir), capture_output=True, text=True,
+            timeout=SIM_TIMEOUT, check=False,
+        )
+        vcd = _find_vcd(shadow_dir, "shadow_wave.vcd")
+        if vcd and _has_waveform_events(parse_vcd(vcd)):
+            return vcd
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        return None
+    return None
 
 
 def check_compile_only(rtl_path: Path, tb_path: Path, workdir: Path) -> tuple[bool, str]:
@@ -113,7 +216,7 @@ def check_compile_only(rtl_path: Path, tb_path: Path, workdir: Path) -> tuple[bo
 
 
 def safe_run_simulation(rtl_path: Path, tb_path: Path, workdir: Path) -> dict:
-    """A clean exit is not PASS; the TB must emit RTL_GUARDIAN_PASS."""
+    """Run Icarus Verilog; a clean exit is not PASS without RTL_GUARDIAN_PASS."""
     output_file = workdir / "rtl_guardian_sim.out"
     for old in workdir.glob("*.vcd"):
         try:
@@ -122,9 +225,8 @@ def safe_run_simulation(rtl_path: Path, tb_path: Path, workdir: Path) -> dict:
             pass
 
     sources = [str(rtl_path), str(tb_path)]
-    tb_text = tb_path.read_text(encoding="utf-8", errors="replace")
-    tb_no_comments = re.sub(r"//.*", "", tb_text)
-    if "$dumpfile" not in tb_no_comments:
+    tb_clean = strip_verilog_comments(tb_path.read_text(encoding="utf-8", errors="replace"))
+    if "$dumpfile" not in tb_clean or "$dumpvars" not in tb_clean:
         probe_path = workdir / "_rtl_guardian_vcd_probe.v"
         probe_path.write_text(
             'module __rtl_guardian_vcd_probe;\n'
@@ -161,11 +263,18 @@ def safe_run_simulation(rtl_path: Path, tb_path: Path, workdir: Path) -> dict:
         status = "PASS" if passed else (
             "FAIL" if sim.returncode != 0 or has_fail or failure_text else "INCONCLUSIVE"
         )
+
+        vcd_path = _find_vcd(workdir)
+        if not vcd_path or not _has_waveform_events(parse_vcd(vcd_path)):
+            shadow_vcd = _capture_shadow_vcd(rtl_path, tb_path, workdir)
+            if shadow_vcd:
+                vcd_path = shadow_vcd
+
         return {
             "stage": "simulate", "passed": passed, "status": status,
             "returncode": sim.returncode,
             "output": output or "(No simulator console output.)",
-            "vcd_path": _find_vcd(workdir),
+            "vcd_path": vcd_path,
         }
     except subprocess.TimeoutExpired:
         return {"stage": "timeout", "passed": False, "status": "FAIL",
@@ -226,6 +335,7 @@ def parse_vcd(path: Optional[Path]) -> dict:
                         events.append((timestamp, value))
     except OSError:
         pass
+    traces = {k: v for k, v in traces.items() if v}
     return {"traces": traces, "truncated": truncated,
             "signals": len(traces), "events_dropped": dropped}
 
@@ -246,7 +356,7 @@ def summarize_vcd(data: dict) -> str:
 
 def make_diff(old: str, new: str, filename: str) -> str:
     return "".join(difflib.unified_diff(
-        old.splitlines(True), new.splitlines(True),
+        (old or "").splitlines(True), (new or "").splitlines(True),
         fromfile=f"{filename} (before)", tofile=f"{filename} (after)"
     ))
 
@@ -254,66 +364,148 @@ def make_diff(old: str, new: str, filename: str) -> str:
 def _is_auth_error(message: str) -> bool:
     u = message.upper()
     return any(x in u for x in (
-        "401", "403", "PERMISSION_DENIED", "API_KEY_INVALID", "API KEY NOT VALID"
+        "401", "403", "PERMISSION_DENIED", "API_KEY_INVALID", "API KEY NOT VALID", "INVALID_API_KEY"
     ))
 
 
 def _is_skip_model_error(message: str) -> bool:
     u = message.upper()
     return any(x in u for x in (
-        "429", "RESOURCE_EXHAUSTED", "QUOTA", "404", "NOT_FOUND",
+        "429", "RESOURCE_EXHAUSTED", "QUOTA", "RATE_LIMIT", "404", "NOT_FOUND",
         "503", "UNAVAILABLE", "OVERLOADED", "504", "DEADLINE_EXCEEDED", "NOT SUPPORTED"
     ))
 
 
-def build_model_order(selected_model: str = "auto") -> list[str]:
+def build_model_order(
+    selected_model: str = "auto",
+    prefer_deep: bool = False,
+    has_groq: bool = False,
+    has_gemini: bool = False,
+) -> list[str]:
     ordered = []
     if selected_model and selected_model != "auto":
         ordered.append(selected_model.strip())
-    env_primary = os.getenv("GEMINI_MODEL", "").strip()
-    env_fallback = os.getenv("GEMINI_FALLBACK_MODEL", "").strip()
-    if env_primary:
-        ordered.append(env_primary)
-    if env_fallback:
-        ordered.append(env_fallback)
-    ordered.extend(DEFAULT_MODELS)
+    if prefer_deep:
+        if has_gemini:
+            ordered.extend(GEMINI_MODELS)
+        if has_groq:
+            ordered.extend(GROQ_MODELS)
+    else:
+        if has_groq:
+            ordered.extend(GROQ_MODELS)
+        if has_gemini:
+            ordered.extend(GEMINI_MODELS)
     return list(dict.fromkeys(m for m in ordered if m))
 
 
-def call_gemini(
+def _call_groq_model(
+    model_id: str, prompt: str, groq_key: str, high_reasoning: bool = False
+) -> str:
+    payload = {
+        "model": model_id,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.2,
+        "max_completion_tokens": 4096,
+        "reasoning_effort": "high" if high_reasoning else "low",
+    }
+    req = urllib.request.Request(
+        GROQ_API_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {groq_key}",
+            "Content-Type": "application/json",
+            "User-Agent": "RTL-Guardian/2.0",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=API_TIMEOUT_MS / 1000.0) as resp:
+            body = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"HTTP {exc.code}: {err_body[:220]}") from exc
+
+    choices = body.get("choices") or []
+    content = (choices[0].get("message", {}).get("content") if choices else "") or ""
+    content = re.sub(r"<think>.*?</think>", "", content, flags=re.S | re.I).strip()
+    return content
+
+
+def _call_gemini_model(
+    client, model_id: str, prompt: str, high_reasoning: bool = False
+) -> str:
+    effort = "HIGH" if high_reasoning else "LOW"
+    try:
+        cfg = types.GenerateContentConfig(
+            temperature=0.2,
+            thinking_config=types.ThinkingConfig(thinking_level=effort),
+        )
+        response = client.models.generate_content(model=model_id, contents=prompt, config=cfg)
+        return (getattr(response, "text", None) or "").strip()
+    except Exception as exc:
+        err_up = str(exc).upper()
+        if "THINKING" in err_up or "INVALID_ARGUMENT" in err_up or "400" in err_up:
+            cfg = types.GenerateContentConfig(temperature=0.2)
+            response = client.models.generate_content(model=model_id, contents=prompt, config=cfg)
+            return (getattr(response, "text", None) or "").strip()
+        raise
+
+
+def call_llm(
     prompt: str,
     status_cb=None,
     selected_model: str = "auto",
     dead_models: Optional[set[str]] = None,
+    api_key: Optional[str] = None,
+    groq_api_key: Optional[str] = None,
+    high_reasoning: bool = False,
 ) -> tuple[Optional[str], str]:
-    key = os.getenv("GEMINI_API_KEY", "").strip()
-    if not key:
-        return None, "GEMINI_API_KEY is not configured."
-    if genai is None:
-        return None, "google-genai package is not installed."
+    gemini_key = (api_key or os.getenv("GEMINI_API_KEY", "")).strip()
+    groq_key = (groq_api_key or os.getenv("GROQ_API_KEY", "")).strip()
+    has_gemini = bool(gemini_key and genai is not None)
+    has_groq = bool(groq_key)
+
+    if not has_groq and not has_gemini:
+        return None, "Neither GROQ_API_KEY nor GEMINI_API_KEY is configured."
 
     skipped = dead_models if dead_models is not None else set()
-    models = [m for m in build_model_order(selected_model) if m not in skipped]
-    if not models:
-        return None, "All Gemini models in the fallback list hit quota or failed."
-
-    try:
-        client = genai.Client(
-            api_key=key,
-            http_options=types.HttpOptions(timeout=API_TIMEOUT_MS),
+    models = [
+        m for m in build_model_order(
+            selected_model=selected_model,
+            prefer_deep=high_reasoning,
+            has_groq=has_groq,
+            has_gemini=has_gemini,
         )
-    except Exception as exc:
-        return None, f"Gemini client initialization failed: {exc}"
+        if m not in skipped
+    ]
+    if not models:
+        return None, "All configured LLM models hit quota or failed."
+
+    gemini_client = None
+    if has_gemini:
+        try:
+            gemini_client = genai.Client(
+                api_key=gemini_key,
+                http_options=types.HttpOptions(timeout=API_TIMEOUT_MS),
+            )
+        except Exception:
+            gemini_client = None
 
     last_error = "No model response."
+    tier_tag = "deep" if high_reasoning else "fast"
     for model in models:
-        emit(status_cb, f"Requesting Gemini model `{model}`...")
+        is_groq = model.startswith("groq/")
+        if is_groq and not has_groq:
+            continue
+        if not is_groq and gemini_client is None:
+            continue
+
+        emit(status_cb, f"Requesting `{model}` ({tier_tag})...")
         try:
-            response = client.models.generate_content(
-                model=model, contents=prompt,
-                config=types.GenerateContentConfig(temperature=0.2),
-            )
-            text = (getattr(response, "text", None) or "").strip()
+            if is_groq:
+                text = _call_groq_model(model[5:], prompt, groq_key, high_reasoning=high_reasoning)
+            else:
+                text = _call_gemini_model(gemini_client, model, prompt, high_reasoning=high_reasoning)
             if text:
                 emit(status_cb, f"Response received from `{model}`.")
                 return text, model
@@ -322,16 +514,21 @@ def call_gemini(
             err_text = str(exc)
             last_error = f"{model}: {err_text}"
             if _is_auth_error(err_text):
-                emit(status_cb, f"API key rejected on `{model}` — stopping.")
-                break
+                skipped.add(model)
+                emit(status_cb, f"Auth error on `{model}` — skipping provider...")
+                continue
             if _is_skip_model_error(err_text):
                 skipped.add(model)
                 short_err = err_text.splitlines()[0][:90]
                 emit(status_cb, f"`{model}` skipped ({short_err}) — switching to next model...")
                 continue
-            emit(status_cb, f"Gemini error on `{model}`: {err_text[:140]}")
-            time.sleep(0.4)
+            emit(status_cb, f"Error on `{model}`: {err_text[:130]}")
+            time.sleep(0.3)
     return None, last_error
+
+
+# Backward-compatible alias
+call_gemini = call_llm
 
 
 def extract_verilog(text: str) -> str:
@@ -346,119 +543,257 @@ def extract_verilog(text: str) -> str:
     return match.group(1).strip() if match else ""
 
 
+def _generate_rtl_from_spec(
+    spec_text: str, status_cb, selected_model: str, dead_models: set[str],
+    api_key: Optional[str], groq_api_key: Optional[str],
+) -> tuple[Optional[str], str, str, str]:
+    emit(status_cb, "Generating synthesizable Verilog RTL from specification...")
+    prompt = (
+        "You are a senior digital VLSI RTL designer.\n"
+        "Design a clean, synthesizable Verilog-2001 module that strictly satisfies the specification below.\n"
+        "Requirements:\n"
+        "1. Use clear, standard port names (e.g., clk, rst_n for active-low reset or rst for active-high).\n"
+        "2. Avoid latches, combinational loops, and SystemVerilog-only keywords so it works in Icarus Verilog and Vivado.\n"
+        "3. Include a brief comment header summarizing the port interface and intended behavior.\n\n"
+        "Give a 2-3 bullet design summary, then output ONE complete Verilog module inside a single\n"
+        f"{FENCE}verilog code block.\n\n"
+        f"Circuit Specification:\n{spec_text}\n"
+    )
+    response, model = call_llm(
+        prompt, status_cb, selected_model=selected_model, dead_models=dead_models,
+        api_key=api_key, groq_api_key=groq_api_key, high_reasoning=False,
+    )
+    if not response:
+        return None, model, "", f"AI unavailable for RTL generation: {model}"
+    rtl = extract_verilog(response)
+    notes = response.split(FENCE)[0].strip()
+    if not rtl:
+        return None, model, notes, "No complete Verilog module returned from specification."
+    mod = extract_module_name(rtl, "generated_design")
+    emit(status_cb, f"Generated RTL module `{mod}`.")
+    return rtl, model, notes, ""
+
+
+def _generate_or_repair_tb(
+    rtl: str, existing_tb: str, tb_warnings: list[str], s_rtl: Path, tb_name: str,
+    sandbox: Path, status_cb, selected_model: str, dead_models: set[str],
+    api_key: Optional[str], groq_api_key: Optional[str], spec_text: str = "",
+) -> tuple[Optional[str], str, str, str]:
+    """Generate an independent TB from spec/RTL or repair a broken TB, verifying compilation."""
+    from_spec = bool((spec_text or "").strip()) and not (existing_tb or "").strip()
+    is_new = not (existing_tb or "").strip()
+    if from_spec:
+        emit(status_cb, "Generating independent self-checking testbench from specification...")
+    elif is_new:
+        emit(status_cb, "Generating self-checking reference testbench from RTL...")
+    else:
+        emit(status_cb, "Auto-repairing broken testbench...")
+
+    if from_spec:
+        header_only = extract_module_header(rtl)
+        prompt = (
+            "You are an independent RTL verification engineer.\n"
+            "Write a thorough, self-checking Verilog testbench derived ONLY from the specification\n"
+            "and exact port interface below. Do NOT assume the DUT is bug-free — catch real logic,\n"
+            "reset, timing, boundary, and state-transition mistakes.\n\n"
+            "Mandatory requirements:\n"
+            "1. Include `timescale 1ns/1ps and a continuous clock generator (always #5 clk = ~clk;) if clocked.\n"
+            "2. Drive reset with the correct polarity across at least one active clock edge.\n"
+            "3. Avoid race conditions: drive inputs on negedge (or after #1) and check outputs after posedge #1.\n"
+            "4. Verify normal operation, hold/enable behavior, edge cases, and wraparound/corner cases.\n"
+            "5. Include $dumpfile(\"wave.vcd\"); and $dumpvars(0, <exact_tb_module_name>); for waveform capture.\n"
+            f"6. Track failures with an integer fail_count. Print $display(\"{PASS_MARKER}\"); ONLY when fail_count == 0,\n"
+            f"   otherwise print $display(\"{FAIL_MARKER}\"); and call $finish.\n\n"
+            "Give a concise bullet list of the verification test cases, then output ONE complete\n"
+            f"testbench inside a single {FENCE}verilog code block.\n\n"
+            f"Circuit Specification:\n{spec_text}\n\n"
+            f"DUT Port Interface:\n{FENCE}verilog\n{header_only}\n{FENCE}\n"
+        )
+    else:
+        prompt = (
+            "You are a senior RTL verification engineer.\n"
+            + (
+                "Write a thorough, self-checking Verilog testbench for the RTL module below based on its port interface and specification comments.\n"
+                if is_new
+                else "Repair ONLY the testbench so it accurately and thoroughly verifies the intended behavior in the RTL's specification comments and port interface.\n"
+            )
+            + "Do NOT weaken checks to make a buggy RTL pass — the testbench must catch real bugs.\n\n"
+            "Mandatory requirements:\n"
+            "1. Include `timescale 1ns/1ps and a continuous clock generator (always #5 clk = ~clk;) if clocked.\n"
+            "2. Drive reset with the correct active polarity across at least one active clock edge.\n"
+            "3. Avoid race conditions: drive stimulus on negedge (or #1 after edge) and check outputs after posedge #1.\n"
+            "4. Verify all documented features, edge cases, and wraparound/corner cases.\n"
+            "5. Include $dumpfile(\"wave.vcd\"); and $dumpvars(0, <exact_tb_module_name>); for waveform capture.\n"
+            f"6. Track failures with an integer fail_count. Print $display(\"{PASS_MARKER}\"); ONLY when fail_count == 0,\n"
+            f"   otherwise print $display(\"{FAIL_MARKER}\"); and call $finish.\n\n"
+            "Give a brief bullet summary of what the testbench verifies (and bugs fixed, if any), then output\n"
+            f"exactly ONE complete testbench inside a single {FENCE}verilog code block.\n\n"
+            f"RTL:\n{FENCE}verilog\n{rtl}\n{FENCE}\n"
+        )
+        if not is_new:
+            prompt += (
+                f"Current Testbench:\n{FENCE}verilog\n{existing_tb}\n{FENCE}\n"
+                "Static issues detected:\n"
+                + ("\n".join(f"- {w}" for w in tb_warnings) or "- None")
+                + "\n"
+            )
+
+    response, model = call_llm(
+        prompt, status_cb, selected_model=selected_model, dead_models=dead_models,
+        api_key=api_key, groq_api_key=groq_api_key, high_reasoning=False,
+    )
+    if not response:
+        return None, model, "", "AI unavailable for testbench generation."
+
+    candidate_tb = extract_verilog(response)
+    notes = response.split(FENCE)[0].strip()
+    if not candidate_tb:
+        return None, model, notes, "No complete testbench module returned."
+
+    cand_path = sandbox / f"_auto_{tb_name}"
+    cand_path.write_text(candidate_tb + "\n", encoding="utf-8")
+    ok, comp_out = check_compile_only(s_rtl, cand_path, sandbox)
+    if not ok:
+        emit(status_cb, "Retrying testbench compile fix...")
+        retry_prompt = (
+            f"The Verilog testbench you generated failed to compile with iverilog -g2012.\n"
+            f"Fix the compile error and return ONE complete testbench in a {FENCE}verilog block.\n\n"
+            f"DUT Port Interface:\n{FENCE}verilog\n{extract_module_header(rtl)}\n{FENCE}\n"
+            f"Testbench:\n{FENCE}verilog\n{candidate_tb}\n{FENCE}\n"
+            f"Compiler output:\n{comp_out}\n"
+        )
+        retry_resp, model = call_llm(
+            retry_prompt, status_cb, selected_model=selected_model, dead_models=dead_models,
+            api_key=api_key, groq_api_key=groq_api_key, high_reasoning=True,
+        )
+        if retry_resp:
+            retry_tb = extract_verilog(retry_resp)
+            if retry_tb:
+                cand_path.write_text(retry_tb + "\n", encoding="utf-8")
+                ok2, comp_out2 = check_compile_only(s_rtl, cand_path, sandbox)
+                if ok2:
+                    candidate_tb = retry_tb
+                    ok, comp_out = ok2, comp_out2
+
+    if not ok:
+        return None, model, notes, f"Generated testbench failed compile check:\n{comp_out}"
+
+    emit(status_cb, "Reference testbench compiled cleanly and SHA-256 locked.")
+    return candidate_tb, model, notes, ""
+
+
 def _result(**values) -> dict:
     result = {
-        "passed": False, "tier": "Not verified", "mode": "auto_fix",
+        "passed": False, "tier": "Not verified", "mode": "auto_pilot",
         "attempts": 0, "tb_sha256": "", "model_used": "none",
-        "logs": [], "diff": "", "message": "", "final_rtl": "",
+        "logs": [], "diff": "", "tb_diff": "", "tb_notes": "",
+        "design_notes": "", "spec_text": "",
+        "tb_repaired": False, "tb_generated": False, "generated_from_spec": False,
+        "message": "", "final_rtl": "", "final_tb": "",
+        "source_rtl_name": "design.v", "source_tb_name": "tb_design.v",
         "wave_before": {}, "wave_after": {},
         "baseline_status": "UNKNOWN", "final_status": "UNKNOWN",
-        "tb_warnings": [], "proposed_tb": "", "tb_compile_ok": False,
-        "tb_compile_output": "", "proposed_tb_warnings": [],
+        "tb_warnings": [],
     }
     result.update(values)
     return result
 
 
 def run_agent(
-    rtl_path: Path, tb_path: Path, mode: str = "auto_fix",
+    rtl_path: Optional[Path] = None, tb_path: Optional[Path] = None, mode: str = "auto_pilot",
     max_attempts: int = 3, save_artifacts_dir: Optional[Path] = None,
     status_cb: Optional[Callable[[str], None]] = None,
-    selected_model: str = "auto",
+    selected_model: str = "auto", api_key: Optional[str] = None,
+    spec_text: str = "", groq_api_key: Optional[str] = None,
 ) -> dict:
-    rtl_path, tb_path = Path(rtl_path), Path(tb_path)
-    original = rtl_path.read_text(encoding="utf-8", errors="replace") if rtl_path.is_file() else ""
-    tb = tb_path.read_text(encoding="utf-8", errors="replace") if tb_path.is_file() else ""
-    tb_hash = sha256_text(tb)
-    mode = mode if mode in {"auto_fix", "tutor", "tb_audit"} else "auto_fix"
+    mode = mode if mode in {"design_from_spec", "auto_pilot", "auto_fix", "tutor"} else "auto_pilot"
     max_attempts = max(1, min(int(max_attempts), 5))
-    issues = preflight_check(original, tb)
+
+    original = ""
+    if rtl_path and Path(rtl_path).is_file():
+        original = Path(rtl_path).read_text(encoding="utf-8", errors="replace")
+    original_tb = ""
+    if tb_path and Path(tb_path).is_file():
+        original_tb = Path(tb_path).read_text(encoding="utf-8", errors="replace")
+
+    issues = preflight_check(original, original_tb, mode, spec_text=spec_text)
     if issues:
         return _result(
-            tier="Pre-flight failed", mode=mode, tb_sha256=tb_hash,
-            final_rtl=original,
-            message="Input checks failed:\n- " + "\n- ".join(issues)
+            tier="Pre-flight failed", mode=mode, tb_sha256=sha256_text(original_tb),
+            final_rtl=original, final_tb=original_tb, spec_text=spec_text,
+            message="Input checks failed:\n- " + "\n- ".join(issues),
         )
 
-    tb_warnings = audit_testbench_static(tb)
-    rtl_name = safe_filename(rtl_path.name, "design.v")
-    tb_name = safe_filename(tb_path.name, "tb_design.v")
-    artifacts = Path(save_artifacts_dir or rtl_path.parent)
+    artifacts = Path(save_artifacts_dir or (Path(rtl_path).parent if rtl_path else Path.cwd()))
     artifacts.mkdir(parents=True, exist_ok=True)
     dead_models: set[str] = set()
+    last_model = "none"
+    design_notes = ""
+    generated_from_spec = mode == "design_from_spec"
+
+    if generated_from_spec:
+        gen_rtl, gen_model, design_notes, gen_err = _generate_rtl_from_spec(
+            spec_text=spec_text, status_cb=status_cb, selected_model=selected_model,
+            dead_models=dead_models, api_key=api_key, groq_api_key=groq_api_key,
+        )
+        if not gen_rtl:
+            return _result(
+                tier="Tier 3 - RTL generation failed", mode=mode,
+                model_used=gen_model or "offline-local-diagnostics",
+                spec_text=spec_text, message=gen_err, generated_from_spec=True,
+            )
+        original = gen_rtl
+        last_model = gen_model
+        mod_name = extract_module_name(original, "generated_design")
+        rtl_name = safe_filename(f"{mod_name}.v", "generated_design.v")
+        tb_name = safe_filename(f"tb_{mod_name}.v", "tb_generated_design.v")
+    else:
+        rtl_name = safe_filename(Path(rtl_path).name if rtl_path else "design.v", "design.v")
+        tb_name = safe_filename(
+            Path(tb_path).name if tb_path else f"tb_{Path(rtl_name).stem}.v", "tb_design.v"
+        )
+
+    tb = original_tb
+    tb_warnings = audit_testbench_static(tb)
+    tb_repaired = False
+    tb_generated = not tb.strip()
+    tb_notes = ""
+    tb_diff = ""
 
     with tempfile.TemporaryDirectory(prefix="rtl_guardian_") as folder:
         sandbox = Path(folder)
         s_rtl, s_tb = sandbox / rtl_name, sandbox / tb_name
         s_rtl.write_text(original, encoding="utf-8")
-        s_tb.write_text(tb, encoding="utf-8")
 
-        if mode == "tb_audit":
-            emit(status_cb, f"Running static testbench checks ({len(tb_warnings)} warning(s))...")
-            baseline = safe_run_simulation(s_rtl, s_tb, sandbox)
-            before = parse_vcd(baseline.get("vcd_path"))
-            emit(status_cb, "Auditing testbench against RTL specification...")
-            prompt = (
-                "You are a senior RTL verification engineer auditing a Verilog testbench.\n"
-                "Repair ONLY the testbench so it accurately and thoroughly verifies the intended\n"
-                "behavior described in the RTL's specification comments and port interface.\n"
-                "Do NOT weaken checks to make a buggy RTL pass — the testbench must catch real bugs.\n\n"
-                "Mandatory requirements for the repaired testbench:\n"
-                "1. Include `timescale 1ns/1ps and a continuous clock generator (e.g., always #5 clk = ~clk;) if clocked.\n"
-                "2. Drive reset with the correct active polarity and hold it across at least one active clock edge.\n"
-                "3. Avoid race conditions: drive stimulus on negedge (or after #1) and sample outputs after posedge #1.\n"
-                "4. Test all documented features, edge cases, and wraparound/corner cases with explicit self-checks.\n"
-                "5. Include $dumpfile(\"wave.vcd\"); and $dumpvars(0, <tb_module>); for waveform capture.\n"
-                f"6. Track failures with an integer counter. Print $display(\"{PASS_MARKER}\"); ONLY if fail_count == 0,\n"
-                f"   otherwise print $display(\"{FAIL_MARKER}\"); and call $finish.\n\n"
-                "Give a concise bullet list of the testbench bugs you found, then output exactly ONE complete\n"
-                f"repaired testbench inside a single {FENCE}verilog code block.\n\n"
-                f"RTL (for port interface & intended behavior specification):\n{FENCE}verilog\n{original}\n{FENCE}\n"
-                f"Current Testbench to audit & repair:\n{FENCE}verilog\n{tb}\n{FENCE}\n"
-                f"Static warnings detected:\n" + ("\n".join(f"- {w}" for w in tb_warnings) or "- None") + "\n"
-                f"Current baseline simulation output ({baseline['status']}):\n{baseline['output']}\n"
+        if (generated_from_spec and tb_generated) or (mode == "auto_pilot" and (tb_generated or tb_warnings)):
+            repaired_tb, tb_model, notes, tb_err = _generate_or_repair_tb(
+                rtl=original, existing_tb=tb, tb_warnings=tb_warnings,
+                s_rtl=s_rtl, tb_name=tb_name, sandbox=sandbox,
+                status_cb=status_cb, selected_model=selected_model,
+                dead_models=dead_models, api_key=api_key, groq_api_key=groq_api_key,
+                spec_text=spec_text if generated_from_spec else "",
             )
-            response, model = call_gemini(
-                prompt, status_cb, selected_model=selected_model, dead_models=dead_models
-            )
-            if not response:
+            if repaired_tb:
+                tb_diff = make_diff(original_tb, repaired_tb, tb_name)
+                tb = repaired_tb
+                tb_repaired = True
+                tb_notes = notes
+                last_model = tb_model
+            elif tb_generated:
                 return _result(
-                    tier="Tier 3 - Local diagnostics", mode="tb_audit", attempts=1,
-                    tb_sha256=tb_hash, model_used="offline-local-diagnostics",
-                    message=f"Testbench audit unavailable: {model}",
-                    final_rtl=original, wave_before=before["traces"],
-                    baseline_status=baseline["status"], final_status="OFFLINE",
-                    tb_warnings=tb_warnings,
+                    tier="Tier 3 - Testbench generation failed", mode=mode,
+                    model_used=tb_model or last_model or "offline-local-diagnostics",
+                    message=f"Could not generate a reference testbench: {tb_err}",
+                    final_rtl=original, final_tb="", tb_warnings=tb_warnings,
+                    design_notes=design_notes, spec_text=spec_text,
+                    generated_from_spec=generated_from_spec,
+                    source_rtl_name=rtl_name, source_tb_name=tb_name,
                 )
+            else:
+                emit(status_cb, f"Continuing with original testbench ({tb_err[:80]}).")
 
-            proposed_tb = extract_verilog(response)
-            reasoning = response.split(FENCE)[0].strip()
-            compile_ok, compile_out = False, "No complete testbench module extracted."
-            proposed_warnings = []
-            if proposed_tb:
-                cand_tb = sandbox / f"proposed_{tb_name}"
-                cand_tb.write_text(proposed_tb + "\n", encoding="utf-8")
-                emit(status_cb, "Compiling proposed testbench against RTL interface...")
-                compile_ok, compile_out = check_compile_only(s_rtl, cand_tb, sandbox)
-                proposed_warnings = audit_testbench_static(proposed_tb)
-                emit(
-                    status_cb,
-                    "Proposed testbench compiled cleanly." if compile_ok else "Proposed testbench has compile errors.",
-                )
-
-            return _result(
-                passed=False,
-                tier="Testbench Audit — Ready for Human Approval" if compile_ok else "Testbench Audit — Compile Check Failed",
-                mode="tb_audit", attempts=1, tb_sha256=tb_hash, model_used=model,
-                diff=make_diff(tb, proposed_tb, tb_name) if proposed_tb else "",
-                message=reasoning or "Testbench audit complete. Review the diff and click Apply & Lock.",
-                final_rtl=original, wave_before=before["traces"],
-                baseline_status=baseline["status"],
-                final_status="TB READY" if compile_ok else "TB COMPILE ERR",
-                tb_warnings=tb_warnings, proposed_tb=proposed_tb,
-                tb_compile_ok=compile_ok, tb_compile_output=compile_out,
-                proposed_tb_warnings=proposed_warnings,
-            )
+        tb_hash = sha256_text(tb)
+        s_tb.write_text(tb, encoding="utf-8")
 
         emit(status_cb, "Running baseline Icarus Verilog simulation...")
         baseline = safe_run_simulation(s_rtl, s_tb, sandbox)
@@ -468,14 +803,30 @@ def run_agent(
         emit(status_cb, f"Baseline status: {baseline['status']} ({before['signals']} signal(s) captured).")
 
         if baseline["passed"]:
+            if baseline.get("vcd_path"):
+                shutil.copy2(baseline["vcd_path"], artifacts / "wave_after.vcd")
+            fixed = artifacts / f"{Path(rtl_name).stem}_fixed{Path(rtl_name).suffix}"
+            fixed.write_text(original + "\n", encoding="utf-8")
+            if generated_from_spec:
+                tier_label = "Tier 1S - Generated & Verified from Spec (1st Draft)"
+                msg = f"Generated `{rtl_name}` and independent `{tb_name}` passed {PASS_MARKER} on the first simulation."
+            elif tb_repaired:
+                tier_label = "Tier 1B - Baseline passes on Auto-Repaired TB"
+                msg = "Unmodified RTL passed the locked auto-repaired reference testbench."
+            else:
+                tier_label = "Tier 1 - Baseline already passes"
+                msg = "Unmodified RTL passed the locked reference testbench."
             return _result(
-                passed=True, tier="Tier 1 - Baseline already passes",
-                mode=mode, tb_sha256=tb_hash, model_used="local-simulator",
-                message="Unmodified RTL passed the reference testbench.",
-                final_rtl=original, wave_before=before["traces"],
-                wave_after=before["traces"], baseline_status="PASS", final_status="PASS",
-                tb_warnings=tb_warnings,
-                logs=[{"attempt": 0, "stage": "baseline", "output": baseline["output"]}],
+                passed=True, tier=tier_label, mode=mode,
+                tb_sha256=tb_hash, model_used=last_model if last_model != "none" else "local-simulator",
+                message=msg, final_rtl=original, final_tb=tb,
+                tb_diff=tb_diff, tb_notes=tb_notes, design_notes=design_notes,
+                spec_text=spec_text, tb_repaired=tb_repaired, tb_generated=tb_generated,
+                generated_from_spec=generated_from_spec,
+                source_rtl_name=rtl_name, source_tb_name=tb_name,
+                wave_before=before["traces"], wave_after=before["traces"],
+                baseline_status="PASS", final_status="PASS", tb_warnings=tb_warnings,
+                logs=[{"attempt": 0, "stage": "baseline", "verification_status": "PASS", "output": baseline["output"]}],
             )
 
         if mode == "tutor":
@@ -489,8 +840,9 @@ def run_agent(
                 f"Output:\n{baseline['output']}\n"
                 f"Waveform:\n{summarize_vcd(before)}\n"
             )
-            feedback, model = call_gemini(
-                prompt, status_cb, selected_model=selected_model, dead_models=dead_models
+            feedback, model = call_llm(
+                prompt, status_cb, selected_model=selected_model, dead_models=dead_models,
+                api_key=api_key, groq_api_key=groq_api_key, high_reasoning=False,
             )
             if not feedback:
                 feedback = (
@@ -502,16 +854,18 @@ def run_agent(
             return _result(
                 tier="Socratic Tutor Guidance", mode="tutor", attempts=1,
                 tb_sha256=tb_hash, model_used=model, message=feedback,
-                final_rtl=original, wave_before=before["traces"],
+                final_rtl=original, final_tb=tb, wave_before=before["traces"],
                 baseline_status=baseline["status"], final_status=baseline["status"],
-                tb_warnings=tb_warnings,
-                logs=[{"attempt": 1, "stage": baseline["stage"], "output": baseline["output"]}],
+                tb_warnings=tb_warnings, source_rtl_name=rtl_name, source_tb_name=tb_name,
+                logs=[{"attempt": 1, "stage": baseline["stage"], "verification_status": baseline["status"], "output": baseline["output"]}],
             )
 
         current, sim = original, baseline
-        logs, last_model, api_error = [], "none", ""
+        logs, api_error = [], ""
         for attempt in range(1, max_attempts + 1):
-            emit(status_cb, f"AI repair attempt {attempt}/{max_attempts}...")
+            use_deep = attempt >= 2
+            emit(status_cb, f"AI RTL self-repair attempt {attempt}/{max_attempts}...")
+            spec_block = f"Original Specification:\n{spec_text}\n\n" if generated_from_spec else ""
             prompt = (
                 "You are an experienced RTL design and verification engineer.\n"
                 "Repair ONLY the RTL. The reference testbench is immutable: do not weaken, bypass,\n"
@@ -520,14 +874,16 @@ def run_agent(
                 "Verilog-2001. Do not claim verification success; local simulation decides.\n\n"
                 "Give a short evidence-based root-cause explanation, then exactly one complete\n"
                 f"corrected module in one {FENCE}verilog code block. If evidence is insufficient, say so.\n\n"
+                f"{spec_block}"
                 f"Current RTL:\n{FENCE}verilog\n{current}\n{FENCE}\n"
                 f"LOCKED reference testbench (read-only):\n{FENCE}verilog\n{tb}\n{FENCE}\n"
                 f"Latest simulation stage/status: {sim['stage']} / {sim['status']}\n"
                 f"Simulator output:\n{sim['output']}\n"
                 f"Waveform:\n{summarize_vcd(parse_vcd(sim.get('vcd_path')))}\n"
             )
-            response, model = call_gemini(
-                prompt, status_cb, selected_model=selected_model, dead_models=dead_models
+            response, model = call_llm(
+                prompt, status_cb, selected_model=selected_model, dead_models=dead_models,
+                api_key=api_key, groq_api_key=groq_api_key, high_reasoning=use_deep,
             )
             if not response:
                 api_error = model
@@ -552,27 +908,42 @@ def run_agent(
             log["post_output"] = sim["output"]
             log["verification_status"] = sim["status"]
             logs.append(log)
-            emit(status_cb, f"Attempt {attempt} verification: {sim['status']}.")
+            after_parsed = parse_vcd(sim.get("vcd_path"))
+            emit(
+                status_cb,
+                f"Attempt {attempt} verification: {sim['status']} ({after_parsed['signals']} signal(s) captured).",
+            )
             if sha256_text(s_tb.read_text(encoding="utf-8")) != tb_hash:
                 raise RuntimeError("Reference testbench changed during simulation.")
 
             if sim["passed"]:
-                after = parse_vcd(sim.get("vcd_path"))
                 if sim.get("vcd_path"):
                     shutil.copy2(sim["vcd_path"], artifacts / "wave_after.vcd")
                 fixed = artifacts / f"{Path(rtl_name).stem}_fixed{Path(rtl_name).suffix}"
                 fixed.write_text(current + "\n", encoding="utf-8")
+                if generated_from_spec:
+                    tier_label = "Tier 1S - Generated, Self-Repaired & Verified from Spec"
+                elif tb_repaired:
+                    tier_label = "Tier 1B - Verified on Auto-Repaired Locked TB"
+                else:
+                    tier_label = "Tier 1 - Verified on Locked User TB"
                 return _result(
-                    passed=True, tier="Tier 1 - Verified against reference testbench",
-                    mode="auto_fix", attempts=attempt, tb_sha256=tb_hash,
-                    model_used=last_model, logs=logs,
-                    diff=make_diff(original, current, rtl_name),
+                    passed=True, tier=tier_label, mode=mode,
+                    attempts=attempt, tb_sha256=tb_hash, model_used=last_model,
+                    logs=logs, diff=make_diff(original, current, rtl_name),
+                    tb_diff=tb_diff, tb_notes=tb_notes, design_notes=design_notes,
+                    spec_text=spec_text, tb_repaired=tb_repaired, tb_generated=tb_generated,
+                    generated_from_spec=generated_from_spec,
+                    source_rtl_name=rtl_name, source_tb_name=tb_name,
                     message=f"Candidate passed the explicit {PASS_MARKER} check. Saved as {fixed.name}.",
-                    final_rtl=current, wave_before=before["traces"],
-                    wave_after=after["traces"], baseline_status=baseline["status"],
-                    final_status="PASS", tb_warnings=tb_warnings,
+                    final_rtl=current, final_tb=tb,
+                    wave_before=before["traces"], wave_after=after_parsed["traces"],
+                    baseline_status=baseline["status"], final_status="PASS",
+                    tb_warnings=tb_warnings,
                 )
 
+        if sim.get("vcd_path"):
+            shutil.copy2(sim["vcd_path"], artifacts / "wave_after.vcd")
         message = (
             f"AI repair unavailable: {api_error}" if api_error else
             f"Repair attempts ended without a verified pass. Final simulator status: {sim['status']}.\n\n{sim['output']}"
@@ -582,18 +953,22 @@ def run_agent(
                 f"\n\nThe testbench did not emit {PASS_MARKER}. A clean simulator exit "
                 "alone is not proof of correctness."
             )
-        if tb_warnings:
+        if tb_warnings and not tb_repaired:
             message += (
-                "\n\n**Possible testbench issues detected:**\n- "
+                "\n\nTestbench health issues detected:\n- "
                 + "\n- ".join(tb_warnings)
-                + "\n\nSwitch to **Audit & Fix Testbench (Step 1)** in the sidebar to repair and lock the testbench first."
+                + "\n\nSwitch to Auto-Pilot mode to let RTL Guardian repair and lock the testbench automatically."
             )
         return _result(
             tier="Tier 3 - Local diagnostics" if api_error else "Tier 2 - Repair not verified",
-            mode="auto_fix", attempts=len(logs), tb_sha256=tb_hash,
+            mode=mode, attempts=len(logs), tb_sha256=tb_hash,
             model_used=last_model if last_model != "none" else "offline-local-diagnostics",
             logs=logs, diff=make_diff(original, current, rtl_name),
-            message=message, final_rtl=current,
+            tb_diff=tb_diff, tb_notes=tb_notes, design_notes=design_notes,
+            spec_text=spec_text, tb_repaired=tb_repaired, tb_generated=tb_generated,
+            generated_from_spec=generated_from_spec,
+            source_rtl_name=rtl_name, source_tb_name=tb_name,
+            message=message, final_rtl=current, final_tb=tb,
             wave_before=before["traces"],
             wave_after=parse_vcd(sim.get("vcd_path"))["traces"],
             baseline_status=baseline["status"], final_status=sim["status"],
@@ -602,15 +977,24 @@ def run_agent(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="RTL Guardian")
-    parser.add_argument("--rtl", default="design.v")
-    parser.add_argument("--tb", default="tb_design.v")
-    parser.add_argument("--mode", choices=["auto_fix", "tutor", "tb_audit"], default="auto_fix")
+    parser = argparse.ArgumentParser(description="RTL Guardian CLI")
+    parser.add_argument("--rtl", default="")
+    parser.add_argument("--tb", default="")
+    parser.add_argument("--spec", default="", help="Plain-English circuit spec for Design-from-Spec mode")
+    parser.add_argument(
+        "--mode",
+        choices=["design_from_spec", "auto_pilot", "auto_fix", "tutor"],
+        default="auto_pilot",
+    )
     parser.add_argument("--max-attempts", type=int, default=3)
     parser.add_argument("--model", default="auto")
     args = parser.parse_args()
-    result = run_agent(
-        Path(args.rtl), Path(args.tb), args.mode, args.max_attempts, selected_model=args.model
+    run_mode = "design_from_spec" if args.spec else args.mode
+    rtl_arg = Path(args.rtl) if args.rtl else None
+    tb_arg = Path(args.tb) if args.tb else None
+    res = run_agent(
+        rtl_arg, tb_arg, run_mode, args.max_attempts,
+        selected_model=args.model, spec_text=args.spec,
     )
-    print(f"{result['tier']} | PASS={result['passed']} | {result['final_status']} | MODEL={result['model_used']}")
-    print(result["message"])
+    print(f"{res['tier']} | PASS={res['passed']} | {res['final_status']} | MODEL={res['model_used']}")
+    print(res["message"])
