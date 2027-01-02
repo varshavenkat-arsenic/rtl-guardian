@@ -1,5 +1,5 @@
 from __future__ import annotations
-"""RTL Guardian: dual-LLM (Groq + Gemini) Spec-to-RTL & RTL-repair engine."""
+"""RTL Guardian: multi-LLM (Groq + NVIDIA NIM + OpenRouter + Gemini) Spec-to-RTL & RTL-repair engine."""
 
 import argparse
 import difflib
@@ -28,9 +28,21 @@ PASS_MARKER = "RTL_GUARDIAN_PASS"
 FAIL_MARKER = "RTL_GUARDIAN_FAIL"
 
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
+NVIDIA_API_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
+OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
+
 GROQ_MODELS = [
     "groq/openai/gpt-oss-120b",
+    "groq/qwen/qwen3.8-27b",
     "groq/openai/gpt-oss-20b",
+]
+NVIDIA_MODELS = [
+    "nvidia/deepseek-ai/deepseek-v4.1-flash",
+    "nvidia/nvidia/nemotron-3-ultra-550b-a55b",
+]
+OPENROUTER_MODELS = [
+    "openrouter/recursive/flint-1.1:free",
+    "openrouter/nvidia/nemotron-3.5-super-vl:free",
 ]
 GEMINI_MODELS = [
     "gemini-helium",
@@ -40,7 +52,7 @@ GEMINI_MODELS = [
     "gemini-3.1-flash-lite",
     "gemini-3.8-flash",
 ]
-DEFAULT_MODELS = [*GROQ_MODELS, *GEMINI_MODELS]
+DEFAULT_MODELS = [*GROQ_MODELS, *NVIDIA_MODELS, *OPENROUTER_MODELS, *GEMINI_MODELS]
 
 MAX_SOURCE_BYTES = 300_000
 MAX_VCD_LINES = 100_000
@@ -48,7 +60,9 @@ MAX_VCD_SIGNALS = 24
 MAX_EVENTS_PER_SIGNAL = 5_000
 COMPILE_TIMEOUT = 20
 SIM_TIMEOUT = 15
-API_TIMEOUT_MS = 35_000
+API_TIMEOUT_FAST_MS = 45_000
+API_TIMEOUT_DEEP_MS = 90_000
+API_TIMEOUT_MS = API_TIMEOUT_FAST_MS
 
 
 def emit(cb, message: str) -> None:
@@ -368,11 +382,18 @@ def _is_auth_error(message: str) -> bool:
     ))
 
 
-def _is_skip_model_error(message: str) -> bool:
+def _is_permanent_skip_error(message: str) -> bool:
     u = message.upper()
     return any(x in u for x in (
-        "429", "RESOURCE_EXHAUSTED", "QUOTA", "RATE_LIMIT", "404", "NOT_FOUND",
-        "503", "UNAVAILABLE", "OVERLOADED", "504", "DEADLINE_EXCEEDED", "NOT SUPPORTED"
+        "404", "NOT_FOUND", "NOT SUPPORTED", "RESOURCE_EXHAUSTED", "QUOTA", "429", "RATE_LIMIT"
+    ))
+
+
+def _is_transient_skip_error(message: str) -> bool:
+    u = message.upper()
+    return any(x in u for x in (
+        "413", "PAYLOAD", "503", "UNAVAILABLE", "OVERLOADED",
+        "504", "DEADLINE_EXCEEDED", "TIMED OUT", "TIMEOUT",
     ))
 
 
@@ -381,11 +402,18 @@ def build_model_order(
     prefer_deep: bool = False,
     has_groq: bool = False,
     has_gemini: bool = False,
+    has_nvidia: bool = False,
+    has_openrouter: bool = False,
+    large_prompt: bool = False,
 ) -> list[str]:
     ordered = []
     if selected_model and selected_model != "auto":
         ordered.append(selected_model.strip())
-    if prefer_deep:
+    if prefer_deep or large_prompt:
+        if has_nvidia:
+            ordered.extend(NVIDIA_MODELS)
+        if has_openrouter:
+            ordered.extend(OPENROUTER_MODELS)
         if has_gemini:
             ordered.extend(GEMINI_MODELS)
         if has_groq:
@@ -393,33 +421,50 @@ def build_model_order(
     else:
         if has_groq:
             ordered.extend(GROQ_MODELS)
+        if has_nvidia:
+            ordered.extend(NVIDIA_MODELS)
+        if has_openrouter:
+            ordered.extend(OPENROUTER_MODELS)
         if has_gemini:
             ordered.extend(GEMINI_MODELS)
     return list(dict.fromkeys(m for m in ordered if m))
 
 
-def _call_groq_model(
-    model_id: str, prompt: str, groq_key: str, high_reasoning: bool = False
+def _call_openai_compat_model(
+    api_url: str,
+    model_id: str,
+    prompt: str,
+    api_key: str,
+    high_reasoning: bool = False,
+    timeout_s: float = 45.0,
+    extra_headers: Optional[dict] = None,
 ) -> str:
     payload = {
         "model": model_id,
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0.2,
-        "max_completion_tokens": 4096,
-        "reasoning_effort": "high" if high_reasoning else "low",
+        "max_completion_tokens": 8192,
     }
+    if "gpt-oss" in model_id:
+        payload["reasoning_effort"] = "medium" if high_reasoning else "low"
+        payload["include_reasoning"] = False
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "User-Agent": "RTL-Guardian/2.1",
+    }
+    if extra_headers:
+        headers.update(extra_headers)
+
     req = urllib.request.Request(
-        GROQ_API_URL,
+        api_url,
         data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {groq_key}",
-            "Content-Type": "application/json",
-            "User-Agent": "RTL-Guardian/2.0",
-        },
+        headers=headers,
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=API_TIMEOUT_MS / 1000.0) as resp:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             body = json.loads(resp.read().decode("utf-8", errors="replace"))
     except urllib.error.HTTPError as exc:
         err_body = exc.read().decode("utf-8", errors="replace")
@@ -434,7 +479,10 @@ def _call_groq_model(
 def _call_gemini_model(
     client, model_id: str, prompt: str, high_reasoning: bool = False
 ) -> str:
-    effort = "HIGH" if high_reasoning else "LOW"
+    if "flash-lite" in model_id:
+        effort = "LOW"
+    else:
+        effort = "MEDIUM" if high_reasoning else "LOW"
     try:
         cfg = types.GenerateContentConfig(
             temperature=0.2,
@@ -459,34 +507,50 @@ def call_llm(
     api_key: Optional[str] = None,
     groq_api_key: Optional[str] = None,
     high_reasoning: bool = False,
+    nvidia_api_key: Optional[str] = None,
+    openrouter_api_key: Optional[str] = None,
+    avoid_model: Optional[str] = None,
 ) -> tuple[Optional[str], str]:
     gemini_key = (api_key or os.getenv("GEMINI_API_KEY", "")).strip()
     groq_key = (groq_api_key or os.getenv("GROQ_API_KEY", "")).strip()
-    has_gemini = bool(gemini_key and genai is not None)
-    has_groq = bool(groq_key)
+    nvidia_key = (nvidia_api_key or os.getenv("NVIDIA_API_KEY", "")).strip()
+    openrouter_key = (openrouter_api_key or os.getenv("OPENROUTER_API_KEY", "")).strip()
 
-    if not has_groq and not has_gemini:
-        return None, "Neither GROQ_API_KEY nor GEMINI_API_KEY is configured."
+    has_gemini = bool(gemini_key and genai is not None and types is not None)
+    has_groq = bool(groq_key)
+    has_nvidia = bool(nvidia_key)
+    has_openrouter = bool(openrouter_key)
+
+    if not any((has_groq, has_gemini, has_nvidia, has_openrouter)):
+        return None, "No LLM API key is configured."
 
     skipped = dead_models if dead_models is not None else set()
+    large_prompt = len(prompt) > 12_000
     models = [
         m for m in build_model_order(
             selected_model=selected_model,
             prefer_deep=high_reasoning,
             has_groq=has_groq,
             has_gemini=has_gemini,
+            has_nvidia=has_nvidia,
+            has_openrouter=has_openrouter,
+            large_prompt=large_prompt,
         )
         if m not in skipped
     ]
+    if avoid_model and avoid_model in models and len(models) > 1:
+        models.remove(avoid_model)
+        models.append(avoid_model)
     if not models:
         return None, "All configured LLM models hit quota or failed."
 
+    timeout_ms = API_TIMEOUT_DEEP_MS if high_reasoning else API_TIMEOUT_FAST_MS
     gemini_client = None
     if has_gemini:
         try:
             gemini_client = genai.Client(
                 api_key=gemini_key,
-                http_options=types.HttpOptions(timeout=API_TIMEOUT_MS),
+                http_options=types.HttpOptions(timeout=timeout_ms),
             )
         except Exception:
             gemini_client = None
@@ -494,22 +558,41 @@ def call_llm(
     last_error = "No model response."
     tier_tag = "deep" if high_reasoning else "fast"
     for model in models:
-        is_groq = model.startswith("groq/")
-        if is_groq and not has_groq:
+        if model.startswith("groq/") and not has_groq:
             continue
-        if not is_groq and gemini_client is None:
+        if model.startswith("nvidia/") and not has_nvidia:
+            continue
+        if model.startswith("openrouter/") and not has_openrouter:
+            continue
+        if not model.startswith(("groq/", "nvidia/", "openrouter/")) and gemini_client is None:
             continue
 
         emit(status_cb, f"Requesting `{model}` ({tier_tag})...")
         try:
-            if is_groq:
-                text = _call_groq_model(model[5:], prompt, groq_key, high_reasoning=high_reasoning)
+            if model.startswith("groq/"):
+                text = _call_openai_compat_model(
+                    GROQ_API_URL, model[5:], prompt, groq_key,
+                    high_reasoning=high_reasoning, timeout_s=timeout_ms / 1000.0,
+                )
+            elif model.startswith("nvidia/"):
+                text = _call_openai_compat_model(
+                    NVIDIA_API_URL, model[7:], prompt, nvidia_key,
+                    high_reasoning=high_reasoning, timeout_s=timeout_ms / 1000.0,
+                )
+            elif model.startswith("openrouter/"):
+                text = _call_openai_compat_model(
+                    OPENROUTER_API_URL, model[11:], prompt, openrouter_key,
+                    high_reasoning=high_reasoning, timeout_s=timeout_ms / 1000.0,
+                    extra_headers={"X-Title": "RTL-Guardian"},
+                )
             else:
                 text = _call_gemini_model(gemini_client, model, prompt, high_reasoning=high_reasoning)
+
             if text:
                 emit(status_cb, f"Response received from `{model}`.")
                 return text, model
             last_error = f"{model}: empty response"
+            emit(status_cb, f"`{model}` returned empty output — switching to next model...")
         except Exception as exc:
             err_text = str(exc)
             last_error = f"{model}: {err_text}"
@@ -517,10 +600,14 @@ def call_llm(
                 skipped.add(model)
                 emit(status_cb, f"Auth error on `{model}` — skipping provider...")
                 continue
-            if _is_skip_model_error(err_text):
+            if _is_permanent_skip_error(err_text):
                 skipped.add(model)
                 short_err = err_text.splitlines()[0][:90]
                 emit(status_cb, f"`{model}` skipped ({short_err}) — switching to next model...")
+                continue
+            if _is_transient_skip_error(err_text):
+                short_err = err_text.splitlines()[0][:90]
+                emit(status_cb, f"`{model}` timed out/busy ({short_err}) — trying next model...")
                 continue
             emit(status_cb, f"Error on `{model}`: {err_text[:130]}")
             time.sleep(0.3)
@@ -543,11 +630,33 @@ def extract_verilog(text: str) -> str:
     return match.group(1).strip() if match else ""
 
 
-def _generate_rtl_from_spec(
+def _generate_timing_contract(
     spec_text: str, status_cb, selected_model: str, dead_models: set[str],
     api_key: Optional[str], groq_api_key: Optional[str],
+) -> str:
+    emit(status_cb, "Locking cycle-level interface & timing contract...")
+    prompt = (
+        "Read the hardware specification and output ONLY a concise 8-line Interface & Timing Contract:\n"
+        "1. Module name and exact ports with widths/directions.\n"
+        "2. Reset: synchronous active-high (`rst`) or active-low (`rst_n`), and exact reset value (0) of EVERY output so there are no X values after reset.\n"
+        "3. FSM output timing: Moore (registered on posedge clk) or Mealy (combinational).\n"
+        "4. Pulse/credit rule: 1-cycle pulse vs. level hold, and whether excess credit resets or carries over.\n"
+        "5. TB stimulus/check rule: assert reset for 2 full clock cycles before any check; drive inputs on negedge clk; check outputs on the next negedge clk (or posedge #1).\n\n"
+        f"Specification:\n{spec_text}\n"
+    )
+    resp, _ = call_llm(
+        prompt, status_cb, selected_model=selected_model, dead_models=dead_models,
+        api_key=api_key, groq_api_key=groq_api_key, high_reasoning=False,
+    )
+    return (resp or "").strip()
+
+
+def _generate_rtl_from_spec(
+    spec_text: str, status_cb, selected_model: str, dead_models: set[str],
+    api_key: Optional[str], groq_api_key: Optional[str], contract: str = "",
 ) -> tuple[Optional[str], str, str, str]:
     emit(status_cb, "Generating synthesizable Verilog RTL from specification...")
+    contract_block = f"\nTiming Contract (follow strictly):\n{contract}\n" if contract else ""
     prompt = (
         "You are a senior digital VLSI RTL designer.\n"
         "Design a clean, synthesizable Verilog-2001 module that strictly satisfies the specification below.\n"
@@ -558,6 +667,7 @@ def _generate_rtl_from_spec(
         "Give a 2-3 bullet design summary, then output ONE complete Verilog module inside a single\n"
         f"{FENCE}verilog code block.\n\n"
         f"Circuit Specification:\n{spec_text}\n"
+        f"{contract_block}"
     )
     response, model = call_llm(
         prompt, status_cb, selected_model=selected_model, dead_models=dead_models,
@@ -578,6 +688,7 @@ def _generate_or_repair_tb(
     rtl: str, existing_tb: str, tb_warnings: list[str], s_rtl: Path, tb_name: str,
     sandbox: Path, status_cb, selected_model: str, dead_models: set[str],
     api_key: Optional[str], groq_api_key: Optional[str], spec_text: str = "",
+    contract: str = "",
 ) -> tuple[Optional[str], str, str, str]:
     """Generate an independent TB from spec/RTL or repair a broken TB, verifying compilation."""
     from_spec = bool((spec_text or "").strip()) and not (existing_tb or "").strip()
@@ -591,6 +702,7 @@ def _generate_or_repair_tb(
 
     if from_spec:
         header_only = extract_module_header(rtl)
+        contract_block = f"Timing Contract (follow strictly):\n{contract}\n\n" if contract else ""
         prompt = (
             "You are an independent RTL verification engineer.\n"
             "Write a thorough, self-checking Verilog testbench derived ONLY from the specification\n"
@@ -598,8 +710,8 @@ def _generate_or_repair_tb(
             "reset, timing, boundary, and state-transition mistakes.\n\n"
             "Mandatory requirements:\n"
             "1. Include `timescale 1ns/1ps and a continuous clock generator (always #5 clk = ~clk;) if clocked.\n"
-            "2. Drive reset with the correct polarity across at least one active clock edge.\n"
-            "3. Avoid race conditions: drive inputs on negedge (or after #1) and check outputs after posedge #1.\n"
+            "2. Drive reset with the correct polarity across at least two active clock edges before any check.\n"
+            "3. Avoid race conditions: drive inputs on negedge (or after #1) and check outputs after posedge #1 or next negedge.\n"
             "4. Verify normal operation, hold/enable behavior, edge cases, and wraparound/corner cases.\n"
             "5. Include $dumpfile(\"wave.vcd\"); and $dumpvars(0, <exact_tb_module_name>); for waveform capture.\n"
             f"6. Track failures with an integer fail_count. Print $display(\"{PASS_MARKER}\"); ONLY when fail_count == 0,\n"
@@ -607,6 +719,7 @@ def _generate_or_repair_tb(
             "Give a concise bullet list of the verification test cases, then output ONE complete\n"
             f"testbench inside a single {FENCE}verilog code block.\n\n"
             f"Circuit Specification:\n{spec_text}\n\n"
+            f"{contract_block}"
             f"DUT Port Interface:\n{FENCE}verilog\n{header_only}\n{FENCE}\n"
         )
     else:
@@ -620,7 +733,7 @@ def _generate_or_repair_tb(
             + "Do NOT weaken checks to make a buggy RTL pass — the testbench must catch real bugs.\n\n"
             "Mandatory requirements:\n"
             "1. Include `timescale 1ns/1ps and a continuous clock generator (always #5 clk = ~clk;) if clocked.\n"
-            "2. Drive reset with the correct active polarity across at least one active clock edge.\n"
+            "2. Drive reset with the correct active polarity across at least two active clock edges before any check.\n"
             "3. Avoid race conditions: drive stimulus on negedge (or #1 after edge) and check outputs after posedge #1.\n"
             "4. Verify all documented features, edge cases, and wraparound/corner cases.\n"
             "5. Include $dumpfile(\"wave.vcd\"); and $dumpvars(0, <exact_tb_module_name>); for waveform capture.\n"
@@ -729,12 +842,18 @@ def run_agent(
     dead_models: set[str] = set()
     last_model = "none"
     design_notes = ""
+    contract = ""
     generated_from_spec = mode == "design_from_spec"
 
     if generated_from_spec:
+        contract = _generate_timing_contract(
+            spec_text=spec_text, status_cb=status_cb, selected_model=selected_model,
+            dead_models=dead_models, api_key=api_key, groq_api_key=groq_api_key,
+        )
         gen_rtl, gen_model, design_notes, gen_err = _generate_rtl_from_spec(
             spec_text=spec_text, status_cb=status_cb, selected_model=selected_model,
             dead_models=dead_models, api_key=api_key, groq_api_key=groq_api_key,
+            contract=contract,
         )
         if not gen_rtl:
             return _result(
@@ -772,6 +891,7 @@ def run_agent(
                 status_cb=status_cb, selected_model=selected_model,
                 dead_models=dead_models, api_key=api_key, groq_api_key=groq_api_key,
                 spec_text=spec_text if generated_from_spec else "",
+                contract=contract,
             )
             if repaired_tb:
                 tb_diff = make_diff(original_tb, repaired_tb, tb_name)
@@ -837,8 +957,8 @@ def run_agent(
                 f"RTL:\n{FENCE}verilog\n{original}\n{FENCE}\n"
                 f"Read-only reference testbench:\n{FENCE}verilog\n{tb}\n{FENCE}\n"
                 f"Simulation stage/status: {baseline['stage']} / {baseline['status']}\n"
-                f"Output:\n{baseline['output']}\n"
-                f"Waveform:\n{summarize_vcd(before)}\n"
+                f"Output:\n{baseline['output'][:2500]}\n"
+                f"Waveform:\n{summarize_vcd(before)[:2000]}\n"
             )
             feedback, model = call_llm(
                 prompt, status_cb, selected_model=selected_model, dead_models=dead_models,
@@ -866,6 +986,7 @@ def run_agent(
             use_deep = attempt >= 2
             emit(status_cb, f"AI RTL self-repair attempt {attempt}/{max_attempts}...")
             spec_block = f"Original Specification:\n{spec_text}\n\n" if generated_from_spec else ""
+            contract_block = f"Timing Contract:\n{contract}\n\n" if contract else ""
             prompt = (
                 "You are an experienced RTL design and verification engineer.\n"
                 "Repair ONLY the RTL. The reference testbench is immutable: do not weaken, bypass,\n"
@@ -875,15 +996,17 @@ def run_agent(
                 "Give a short evidence-based root-cause explanation, then exactly one complete\n"
                 f"corrected module in one {FENCE}verilog code block. If evidence is insufficient, say so.\n\n"
                 f"{spec_block}"
+                f"{contract_block}"
                 f"Current RTL:\n{FENCE}verilog\n{current}\n{FENCE}\n"
                 f"LOCKED reference testbench (read-only):\n{FENCE}verilog\n{tb}\n{FENCE}\n"
                 f"Latest simulation stage/status: {sim['stage']} / {sim['status']}\n"
-                f"Simulator output:\n{sim['output']}\n"
-                f"Waveform:\n{summarize_vcd(parse_vcd(sim.get('vcd_path')))}\n"
+                f"Simulator output (trimmed):\n{sim['output'][:2500]}\n"
+                f"Waveform (trimmed):\n{summarize_vcd(parse_vcd(sim.get('vcd_path')))[:2000]}\n"
             )
             response, model = call_llm(
                 prompt, status_cb, selected_model=selected_model, dead_models=dead_models,
                 api_key=api_key, groq_api_key=groq_api_key, high_reasoning=use_deep,
+                avoid_model=last_model if attempt >= 2 else None,
             )
             if not response:
                 api_error = model
